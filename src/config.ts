@@ -1,0 +1,43 @@
+import { Networks, StrKey } from '@stellar/stellar-sdk';
+import { z } from 'zod';
+
+const url = z.url().transform((v) => v.replace(/\/+$/, ''));
+
+const schema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  PORT: z.coerce.number().int().default(3001),
+  DATABASE_URL: z.string().min(1),
+  /** Public origin of the web app. Payment links point here, and only it may send cookies. */
+  APP_URL: url,
+  STELLAR_NETWORK: z.enum(['testnet', 'public']).default('testnet'),
+  HORIZON_URL: url,
+  SOROBAN_RPC_URL: url,
+  USDC_ISSUER: z.string().refine((v) => StrKey.isValidEd25519PublicKey(v), 'must be a G… address'),
+  COMPLIANCE_CONTRACT_ID: z.string().refine((v) => StrKey.isValidContract(v), 'must be a C… address'),
+  /** What to do with a payer the compliance contract has no entry for. Blocked is always refused. */
+  COMPLIANCE_UNKNOWN_POLICY: z.enum(['allow', 'deny']).default('allow'),
+  /** 32 bytes, hex. Encrypts webhook secrets at rest. */
+  ENCRYPTION_KEY: z.string().regex(/^[0-9a-f]{64}$/i, 'must be 64 hex characters'),
+  /** Proxies in front of the API whose X-Forwarded-For entries can be believed. */
+  TRUST_PROXY_HOPS: z.coerce.number().int().min(0).default(0),
+  /** Development only: lets webhooks reach http:// and private addresses. */
+  ALLOW_PRIVATE_WEBHOOKS: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
+});
+
+export type Config = z.infer<typeof schema> & { networkPassphrase: string };
+export const CONFIG = Symbol('CONFIG');
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const parsed = schema.safeParse(env);
+  if (!parsed.success) {
+    const lines = parsed.error.issues.map((i) => `  ${i.path.join('.')}: ${i.message}`);
+    throw new Error(`Invalid configuration:\n${lines.join('\n')}`);
+  }
+  if (parsed.data.NODE_ENV === 'production' && parsed.data.ALLOW_PRIVATE_WEBHOOKS) {
+    throw new Error('ALLOW_PRIVATE_WEBHOOKS cannot be enabled in production');
+  }
+  return {
+    ...parsed.data,
+    networkPassphrase: parsed.data.STELLAR_NETWORK === 'public' ? Networks.PUBLIC : Networks.TESTNET,
+  };
+}
