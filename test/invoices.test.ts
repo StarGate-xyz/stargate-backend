@@ -72,6 +72,16 @@ describe('invoices', () => {
     expect((await m.get('/invoices?cursor=garbage')).status).toBe(400);
   });
 
+  it('finds invoices whose payment needs attention', async () => {
+    const m = await h.merchant();
+    const [a] = [(await m.post('/invoices', { amount_usdc: '1' })).body.invoice, await m.post('/invoices', { amount_usdc: '2' })];
+    await h.db.query(`INSERT INTO payment_events (paging_token, invoice_id, tx_hash, payer, amount_usdc, outcome, ledger_closed_at)
+      VALUES ($1::text, $1::uuid, 'tx', 'G', 0.5, 'amount_mismatch', now())`, [a.id]);
+    expect((await m.get('/invoices?attention=true')).body.invoices.map((i: any) => i.id)).toEqual([a.id]);
+    expect((await m.get('/invoices')).body.invoices).toHaveLength(2);
+    expect((await m.get('/merchants/me/stats')).body.attention_count).toBe(1);
+  });
+
   it('cancels only once, and never after payment', async () => {
     const m = await h.merchant();
     const { invoice: a } = (await m.post('/invoices', { amount_usdc: '1' })).body;

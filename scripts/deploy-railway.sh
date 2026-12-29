@@ -40,7 +40,8 @@ SHARED=(
   COMPLIANCE_CONTRACT_ID=CDL7YB6VKSUX6IAIE2EXIBUIFZIVXEGWEBYZZ62IHPUHPNFAWFM4TOX2
   COMPLIANCE_UNKNOWN_POLICY=allow
 )
-vars api "${SHARED[@]}" NODE_ENV=production PORT=3001 STELLAR_NETWORK=testnet TRUST_PROXY_HOPS=2 \
+# One hop: Railway's edge sets X-Forwarded-For, and the web app passes it on unchanged.
+vars api "${SHARED[@]}" NODE_ENV=production PORT=3001 STELLAR_NETWORK=testnet TRUST_PROXY_HOPS=1 \
   'APP_URL=https://${{web.RAILWAY_PUBLIC_DOMAIN}}'
 vars reconciler "${SHARED[@]}" PORT=8080 'NETWORK_PASSPHRASE=Test SDF Network ; September 2015'
 vars web PORT=3000 API_URL=http://api.railway.internal:3001 'APP_URL=https://${{web.RAILWAY_PUBLIC_DOMAIN}}'

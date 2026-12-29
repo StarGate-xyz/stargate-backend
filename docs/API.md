@@ -4,6 +4,20 @@ Base path `/api/v1`. JSON, snake_case. Amounts are decimal **strings** with up t
 
 Errors always look like `{ "error": { "code": "INVOICE_NOT_FOUND", "message": "Human sentence." } }`. Validation failures are `400 VALIDATION_FAILED`.
 
+Any endpoint can also return:
+
+| Code | When |
+| --- | --- |
+| `401 UNAUTHENTICATED` | No session or API key, or it is no longer valid |
+| `403 SESSION_REQUIRED` | An API key was used outside the invoices endpoints |
+| `403 ORIGIN_NOT_ALLOWED` | A browser request that didn't come from the web app |
+| `404 …_NOT_FOUND` | It doesn't exist, or belongs to another merchant |
+| `429 RATE_LIMITED` | Too many requests. Wait a minute |
+| `503 BUSY`, `503 TOO_MANY_STREAMS` | Overloaded. Try again shortly |
+| `500 INTERNAL` | Our fault |
+
+`409 TOO_MANY_API_KEYS` (20) and `409 TOO_MANY_WEBHOOKS` (10) are the per-merchant limits.
+
 ## Authentication
 
 - **Dashboard**: `sg_session` cookie (httpOnly, SameSite=Lax, Secure in production, 7 days), set by register, login and reset. The web app serves the API under its own origin (`/api/v1/*` is rewritten to this service), so the cookie is first-party. Mutating requests with a cookie must come from an allowed `Origin`.
@@ -28,7 +42,7 @@ Errors always look like `{ "error": { "code": "INVOICE_NOT_FOUND", "message": "H
 | Method and path | Body → result |
 | --- | --- |
 | `POST /invoices` | `{amount_usdc, description?, reference?, expires_in_minutes?}` (default 60, 5–43200; description ≤ 500, reference ≤ 100) → `201 {invoice}`. Optional `Idempotency-Key` header: a replay returns the original invoice; the same key with a different body is `409 IDEMPOTENCY_CONFLICT`. `409 PAYOUT_ADDRESS_REQUIRED` until the merchant has an address |
-| `GET /invoices?status=&q=&cursor=&limit=` | → `{invoices, next_cursor: string|null}`. `q` matches reference, description or id prefix. limit ≤ 100, default 25 |
+| `GET /invoices?status=&q=&attention=&cursor=&limit=` | → `{invoices, next_cursor: string|null}`. `q` matches reference, description or id prefix. `attention=true` keeps only invoices with a payment that arrived but didn't settle them. limit ≤ 100, default 25 |
 | `GET /invoices/:id` | → `{invoice, payments}` |
 | `POST /invoices/:id/cancel` | → `{invoice}` with `cancelling: true`. Checkout stops at once, and the status becomes `cancelled` when the reconciler confirms no payment was already on its way (usually 1 to 2 minutes, up to about 7 if a payer was signing). If one was, the invoice becomes `paid` instead. `409 INVOICE_NOT_PENDING` |
 

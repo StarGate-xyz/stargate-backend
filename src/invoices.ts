@@ -20,6 +20,8 @@ type Create = z.infer<typeof Create>;
 const List = z.object({
   status: z.enum(['pending', 'paid', 'expired', 'cancelled']).optional(),
   q: z.string().trim().max(100).optional(),
+  /** Only invoices with a payment that arrived but didn't settle them. */
+  attention: z.literal('true').optional(),
   cursor: z.string().max(200).optional(),
   limit: z.coerce.number().int().min(1).max(100).default(25),
 });
@@ -93,8 +95,9 @@ export class Invoices {
        WHERE merchant_id = $1 AND ($2::text IS NULL OR status = $2)
          AND ($3::text IS NULL OR reference ILIKE '%' || $3 || '%' OR description ILIKE '%' || $3 || '%' OR id::text ILIKE $3 || '%')
          AND ($4::timestamptz IS NULL OR (created_at, id) < ($4::timestamptz, $5::uuid))
+         AND ($7::boolean IS NOT TRUE OR EXISTS (SELECT 1 FROM payment_events p WHERE p.invoice_id = invoices.id AND p.outcome <> 'matched'))
        ORDER BY created_at DESC, id DESC LIMIT $6`,
-      [merchantId, f.status ?? null, like, after?.[0] ?? null, after?.[1] ?? null, f.limit + 1]);
+      [merchantId, f.status ?? null, like, after?.[0] ?? null, after?.[1] ?? null, f.limit + 1, f.attention === 'true']);
     const page = rows.slice(0, f.limit);
     const last = page.at(-1);
     return {
