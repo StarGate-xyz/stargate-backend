@@ -37,9 +37,9 @@ export class Stellar {
   /** undefined when the account does not exist on the ledger. */
   async loadAccount(address: string): Promise<Horizon.AccountResponse | undefined> {
     try {
-      return await withTimeout(this.horizon.loadAccount(address), 10_000);
+      return await twice(() => withTimeout(this.horizon.loadAccount(address), 6_000));
     } catch (err) {
-      if (err instanceof NotFoundError || (err as { response?: { status?: number } })?.response?.status === 404) return undefined;
+      if (isNotFound(err)) return undefined;
       this.log.error(`Horizon account lookup failed: ${(err as Error).message}`);
       throw new ApiError(503, 'HORIZON_UNAVAILABLE', 'The Stellar network could not be reached. Try again in a moment.');
     }
@@ -68,7 +68,7 @@ export class Stellar {
         .addOperation(new Contract(this.config.COMPLIANCE_CONTRACT_ID).call('status', nativeToScVal(address, { type: 'address' })))
         .setTimeout(30)
         .build();
-      const sim = await withTimeout(this.soroban.simulateTransaction(tx), 10_000);
+      const sim = await twice(() => withTimeout(this.soroban.simulateTransaction(tx), 6_000));
       if (!rpc.Api.isSimulationSuccess(sim) || !sim.result) throw new Error('error' in sim ? String(sim.error) : 'no result');
       return interpretStatus(scValToNative(sim.result.retval), this.config.COMPLIANCE_UNKNOWN_POLICY);
     } catch (err) {
@@ -102,6 +102,19 @@ export function interpretStatus(raw: unknown, unknownPolicy: 'allow' | 'deny', n
     case 'AllowedUntil': return BigInt(until as bigint) > BigInt(nowSecs) ? 'allowed' : fallback;
     case 'Unknown': return fallback;
     default: throw new Error(`unexpected compliance status: ${String(tag)}`);
+  }
+}
+
+const isNotFound = (err: unknown) =>
+  err instanceof NotFoundError || (err as { response?: { status?: number } })?.response?.status === 404;
+
+/** Reads only: one retry, so a single dropped request doesn't stop a payer. */
+async function twice<T>(read: () => Promise<T>): Promise<T> {
+  try {
+    return await read();
+  } catch (err) {
+    if (isNotFound(err)) throw err;
+    return read();
   }
 }
 

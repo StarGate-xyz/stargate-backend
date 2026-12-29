@@ -1,7 +1,9 @@
+import { createServer } from 'node:http';
+import { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config';
 import { decrypt, encrypt, hashPassword, verifyPassword } from '../src/crypto';
-import { interpretStatus, toStroops } from '../src/stellar';
+import { interpretStatus, Stellar, toStroops } from '../src/stellar';
 
 describe('money', () => {
   it('converts without floats', () => {
@@ -24,6 +26,34 @@ describe('compliance status', () => {
     expect(interpretStatus(['AllowedUntil', 100n], 'deny', 100)).toBe('blocked');
     expect(() => interpretStatus(['Surprise'], 'allow')).toThrow();
     expect(() => interpretStatus(undefined, 'allow')).toThrow();
+  });
+});
+
+describe('Stellar network failures', () => {
+  // Answers every request with a 500, or drops it, and counts how often it was asked.
+  const broken = async (run: (s: Stellar, calls: () => number) => Promise<void>, status = 500) => {
+    let calls = 0;
+    const server = createServer((_, res) => { calls++; res.writeHead(status, { 'content-type': 'application/json' }).end('{}'); });
+    await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const issuer = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
+    const stellar = new Stellar(loadConfig({
+      NODE_ENV: 'test', DATABASE_URL: 'x', APP_URL: url, HORIZON_URL: url, SOROBAN_RPC_URL: url, USDC_ISSUER: issuer,
+      COMPLIANCE_CONTRACT_ID: 'CDL7YB6VKSUX6IAIE2EXIBUIFZIVXEGWEBYZZ62IHPUHPNFAWFM4TOX2', ENCRYPTION_KEY: 'ab'.repeat(32),
+    }));
+    await run(stellar, () => calls).finally(() => server.close());
+  };
+  const payer = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
+
+  it('retries screening once, then refuses rather than letting the payer through', () =>
+    broken(async (s, calls) => {
+      await expect(s.screen(payer)).rejects.toMatchObject({ code: 'COMPLIANCE_UNAVAILABLE' });
+      expect(calls()).toBe(2);
+    }));
+
+  it('tells a missing account from an unreachable network', async () => {
+    await broken(async (s) => { await expect(s.loadAccount(payer)).rejects.toMatchObject({ code: 'HORIZON_UNAVAILABLE' }); });
+    await broken(async (s, calls) => { expect(await s.loadAccount(payer)).toBeUndefined(); expect(calls()).toBe(1); }, 404);
   });
 });
 
