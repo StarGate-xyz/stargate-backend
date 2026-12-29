@@ -236,24 +236,45 @@ async fn already_recorded(conn: &mut PgConnection, payment: &Payment) -> Result<
     )
 }
 
+/// Finishes cancellations that nothing can overtake any more: every payment up to `cutoff`
+/// has been processed, and so has the last moment a transaction we handed out could land.
+pub async fn cancel_before(pool: &PgPool, cutoff: DateTime<Utc>) -> Result<u64> {
+    close_in_batches(
+        pool,
+        "UPDATE invoices SET status = 'cancelled' WHERE id IN (
+           SELECT id FROM invoices WHERE status = 'pending' AND cancel_requested_at < $1
+             AND coalesce(prepared_until, '-infinity') < $1
+           ORDER BY cancel_requested_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
+        cutoff,
+    )
+    .await
+}
+
 /// Expires pending invoices whose deadline is before `cutoff`. Only safe once every payment
 /// up to `cutoff` has been processed.
 pub async fn expire_before(pool: &PgPool, cutoff: DateTime<Utc>) -> Result<u64> {
+    close_in_batches(
+        pool,
+        "UPDATE invoices SET status = 'expired' WHERE id IN (
+           SELECT id FROM invoices WHERE status = 'pending' AND expires_at < $1
+           ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
+        cutoff,
+    )
+    .await
+}
+
+async fn close_in_batches(pool: &PgPool, sql: &'static str, cutoff: DateTime<Utc>) -> Result<u64> {
     const BATCH: u64 = 500;
     let mut total = 0;
     loop {
-        let expired = sqlx::query(
-            "UPDATE invoices SET status = 'expired' WHERE id IN (
-               SELECT id FROM invoices WHERE status = 'pending' AND expires_at < $1
-               ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
-        )
-        .bind(cutoff)
-        .bind(BATCH as i64)
-        .execute(pool)
-        .await?
-        .rows_affected();
-        total += expired;
-        if expired < BATCH {
+        let closed = sqlx::query(sql)
+            .bind(cutoff)
+            .bind(BATCH as i64)
+            .execute(pool)
+            .await?
+            .rows_affected();
+        total += closed;
+        if closed < BATCH {
             return Ok(total);
         }
     }

@@ -227,6 +227,54 @@ async fn screening_outage_holds_everything_back_then_recovers() {
 }
 
 #[tokio::test]
+async fn a_cancel_waits_until_no_payment_can_overtake_it() {
+    let mut w = World::new().await;
+    w.cfg.sweep_interval = std::time::Duration::ZERO;
+    let ask = |id, requested: i64, prepared: Option<i64>| {
+        sqlx::query(
+            "UPDATE invoices SET cancel_requested_at = $2, prepared_until = $3 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(at(requested))
+        .bind(prepared.map(at))
+        .execute(&w.pool)
+    };
+    let already_paid = w.invoice(1000, "10", 5000).await;
+    let nobody_paying = w.invoice(1001, "10", 5000).await;
+    let being_signed = w.invoice(1002, "10", 5000).await;
+    let signed_in_time = w.invoice(1003, "10", 5000).await;
+    let not_cancelled = w.invoice(1004, "10", 5000).await;
+    ask(already_paid, 200, None).await.unwrap();
+    ask(nobody_paying, 200, None).await.unwrap();
+    ask(being_signed, 200, Some(400)).await.unwrap();
+    ask(signed_in_time, 200, Some(400)).await.unwrap();
+    // On the ledger before the merchant asked, but not read yet.
+    w.pay(payment(199, 1, 1000, "10.0000000"));
+
+    // The ledger has reached the request, but not by the safety margin.
+    w.chain(|c| c.latest = 210);
+    w.cycle().await.unwrap();
+    assert_eq!(w.status(already_paid).await, "paid");
+    assert_eq!(w.status(nobody_paying).await, "pending");
+
+    w.chain(|c| c.latest = 300);
+    w.cycle().await.unwrap();
+    assert_eq!(w.status(nobody_paying).await, "cancelled");
+    assert_eq!(w.webhooks(nobody_paying).await, ["invoice.cancelled"]);
+    assert_eq!(w.status(being_signed).await, "pending");
+
+    // One of the two signed before the transaction's deadline.
+    w.pay(payment(390, 1, 1003, "10.0000000"));
+    w.chain(|c| c.latest = 500);
+    w.cycle().await.unwrap();
+    assert_eq!(w.status(signed_in_time).await, "paid");
+    assert_eq!(w.status(being_signed).await, "cancelled");
+    assert_eq!(w.status(already_paid).await, "paid");
+    assert_eq!(w.webhooks(already_paid).await, ["invoice.paid"]);
+    assert_eq!(w.status(not_cancelled).await, "pending");
+}
+
+#[tokio::test]
 async fn crash_between_pages_resumes_without_loss_or_repeats() {
     let mut w = World::new().await;
     w.cfg.page_limit = 2;
@@ -236,6 +284,13 @@ async fn crash_between_pages_resumes_without_loss_or_repeats() {
         w.pay(payment(101 + n, 1, 1000 + n as u64, "10.0000000"));
     }
     let unpaid = w.invoice(2000, "10", 110).await;
+    let cancelling = w.invoice(2001, "10", 9000).await;
+    sqlx::query("UPDATE invoices SET cancel_requested_at = $2 WHERE id = $1")
+        .bind(cancelling)
+        .bind(at(110))
+        .execute(&w.pool)
+        .await
+        .unwrap();
     w.chain(|c| {
         c.latest = 5000;
         c.payments_served_before_failure = Some(1);
@@ -245,7 +300,7 @@ async fn crash_between_pages_resumes_without_loss_or_repeats() {
     assert_eq!(w.status(ids[1]).await, "paid");
     // Well past every deadline, but the rest of the feed is unread, so nothing may expire.
     assert_eq!(w.caught_up_to().await, None);
-    for id in [ids[2], ids[4], unpaid] {
+    for id in [ids[2], ids[4], unpaid, cancelling] {
         assert_eq!(w.status(id).await, "pending");
     }
 
@@ -257,6 +312,7 @@ async fn crash_between_pages_resumes_without_loss_or_repeats() {
         assert_eq!(w.webhooks(id).await, ["invoice.paid"]);
     }
     assert_eq!(w.status(unpaid).await, "expired");
+    assert_eq!(w.status(cancelling).await, "cancelled");
     assert_eq!(w.caught_up_to().await, Some(at(5000 - 15)));
 }
 

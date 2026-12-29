@@ -372,6 +372,11 @@ impl Reconciler {
         .execute(&self.pool)
         .await?;
         self.status.caught_up(cutoff);
+        // Cancels first: an invoice that is both was cancelled by its merchant.
+        let cancelled = processor::cancel_before(&self.pool, cutoff).await?;
+        if cancelled > 0 {
+            info!(cancelled, "finished cancelling invoices");
+        }
         let expired = processor::expire_before(&self.pool, cutoff).await?;
         if expired > 0 {
             info!(expired, "expired unpaid invoices");

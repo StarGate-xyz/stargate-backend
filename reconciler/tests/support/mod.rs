@@ -194,7 +194,7 @@ impl World {
         .unwrap();
         sqlx::query(
             "INSERT INTO webhooks (merchant_id, url, secret_enc, events)
-             VALUES ($1, 'https://example.com', 'x', '{invoice.paid,invoice.expired}')",
+             VALUES ($1, 'https://example.com', 'x', '{invoice.paid,invoice.expired,invoice.cancelled}')",
         )
         .bind(merchant)
         .execute(&pool)
