@@ -21,9 +21,11 @@ Every 2.5 seconds it reads the next page of Horizon's network-wide `/payments` f
 
 In every case the money is already in the merchant's own account. Stargate can't hold or return it, so the dashboard shows anything but `matched` as needing attention.
 
+**Not matched:** USDC moved through the token's *contract* (a Soroban `transfer` call) instead of a normal Stellar payment. Stargate's checkout and wallets' ordinary send screens never do this. The merchant gets the money, but the invoice stays unpaid.
+
 ## Expiry and cancellation
 
-Closing an invoice too early could lose a payment that already landed. About every 30 seconds the reconciler notes the newest ledger's close time, reads every payment up to it, and subtracts a 15-second margin. Only then does it close invoices whose deadline is older than that:
+Closing an invoice too early could lose a payment that already landed. About every 30 seconds the reconciler notes the newest ledger's close time, reads every payment up to it, and subtracts a 60-second margin, because the Horizon server answering one request can be a little behind the one answering the next. Only then does it close invoices whose deadline is older than that:
 
 - **expired**: `expires_at` has passed.
 - **cancelled**: the merchant asked for it, and any transaction the API had handed to a payer can no longer land.
@@ -42,7 +44,7 @@ If Horizon is down for an hour, nothing expires for an hour, and payments made i
 
 ## Operating it
 
-`GET /health` on `PORT` returns 200 while it is working or standing by. The API's `/health` shows `lag_seconds`: normally under a minute. **Alert when it passes 5 minutes.**
+`GET /health` on `PORT` returns 200 while it is working or standing by. The API's `/health` shows `lag_seconds`: normally 1 to 2 minutes, most of it the safety margin. **Alert when it passes 5 minutes.**
 
 **After a testnet reset** the stored cursor belongs to a ledger that no longer exists, and so do all pending invoices. Stop the service, run `DELETE FROM reconciler_state;`, and start it again. It begins at the newest payment. On mainnet never do this: set `RECONCILER_START_CURSOR` to a paging token from before the gap, so nothing is missed.
 

@@ -313,15 +313,15 @@ async fn crash_between_pages_resumes_without_loss_or_repeats() {
     }
     assert_eq!(w.status(unpaid).await, "expired");
     assert_eq!(w.status(cancelling).await, "cancelled");
-    assert_eq!(w.caught_up_to().await, Some(at(5000 - 15)));
+    assert_eq!(w.caught_up_to().await, Some(at(5000 - 60)));
 }
 
 #[tokio::test]
 async fn expiry_keeps_a_safety_margin_and_a_full_last_page_is_followed_up() {
     let mut w = World::new().await;
     w.cfg.page_limit = 1;
-    let old = w.invoice(1000, "10", 184).await;
-    let boundary = w.invoice(1001, "10", 185).await;
+    let old = w.invoice(1000, "10", 139).await;
+    let boundary = w.invoice(1001, "10", 140).await;
     let many = w.invoice(1002, "10", 100).await;
     w.pay(payment(150, 1, 5, "1.0000000"));
     w.chain(|c| c.latest = 200);

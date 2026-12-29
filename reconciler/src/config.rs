@@ -121,7 +121,7 @@ impl Config {
                 1_000,
                 600_000,
             )?),
-            expiry_margin: Duration::from_secs(number("EXPIRY_SAFETY_MARGIN_SECS", 15, 0, 3_600)?),
+            expiry_margin: Duration::from_secs(number("EXPIRY_SAFETY_MARGIN_SECS", 60, 0, 3_600)?),
             horizon_requests_per_hour: number(
                 "HORIZON_MAX_REQUESTS_PER_HOUR",
                 3_400,
@@ -175,7 +175,7 @@ mod tests {
         let c = load(&env()).unwrap();
         assert_eq!(c.poll_interval, Duration::from_millis(2500));
         assert_eq!(c.unknown_policy, UnknownPolicy::Allow);
-        assert_eq!(c.expiry_margin, Duration::from_secs(15));
+        assert_eq!(c.expiry_margin, Duration::from_secs(60));
         assert_eq!(c.start_cursor, None);
     }
 
