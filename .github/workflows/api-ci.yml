@@ -33,3 +33,14 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      - name: Image builds, migrates and serves
+        run: |
+          docker build -t api .
+          docker run -d --name api --network host -e PORT=3001 \
+            -e DATABASE_URL=postgres://postgres@localhost:5432/postgres -e APP_URL=https://app.example \
+            -e HORIZON_URL=https://horizon-testnet.stellar.org -e SOROBAN_RPC_URL=https://soroban-testnet.stellar.org \
+            -e USDC_ISSUER=GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5 \
+            -e COMPLIANCE_CONTRACT_ID=CDL7YB6VKSUX6IAIE2EXIBUIFZIVXEGWEBYZZ62IHPUHPNFAWFM4TOX2 \
+            -e ENCRYPTION_KEY=$(openssl rand -hex 32) api
+          curl --retry 20 --retry-delay 1 --retry-all-errors -fsS http://localhost:3001/health || { docker logs api; exit 1; }
+          docker stop -t 10 api && [ "$(docker inspect -f '{{.State.ExitCode}}' api)" != 137 ]
