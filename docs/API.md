@@ -30,7 +30,7 @@ Errors always look like `{ "error": { "code": "INVOICE_NOT_FOUND", "message": "H
 | `POST /invoices` | `{amount_usdc, description?, reference?, expires_in_minutes?}` (default 60, 5–43200; description ≤ 500, reference ≤ 100) → `201 {invoice}`. Optional `Idempotency-Key` header: a replay returns the original invoice; the same key with a different body is `409 IDEMPOTENCY_CONFLICT`. `409 PAYOUT_ADDRESS_REQUIRED` until the merchant has an address |
 | `GET /invoices?status=&q=&cursor=&limit=` | → `{invoices, next_cursor: string|null}`. `q` matches reference, description or id prefix. limit ≤ 100, default 25 |
 | `GET /invoices/:id` | → `{invoice, payments}` |
-| `POST /invoices/:id/cancel` | → `{invoice}` with `cancelling: true`. Checkout stops at once, and the status becomes `cancelled` when the reconciler confirms no payment was already on its way (usually under a minute, up to about 6 if a payer was signing). If one was, the invoice becomes `paid` instead. `409 INVOICE_NOT_PENDING` |
+| `POST /invoices/:id/cancel` | → `{invoice}` with `cancelling: true`. Checkout stops at once, and the status becomes `cancelled` when the reconciler confirms no payment was already on its way (usually 1 to 2 minutes, up to about 7 if a payer was signing). If one was, the invoice becomes `paid` instead. `409 INVOICE_NOT_PENDING` |
 
 `invoice` = `{id, amount_usdc, description, reference, status, cancelling, muxed_address, destination, payment_url, expires_at, paid_at, payer, payment_tx_hash, created_at}`
 `status` = `pending | paid | expired | cancelled`. An invoice past `expires_at` can stay `pending` for a short time, until the reconciler has confirmed no payment landed in time.
