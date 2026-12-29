@@ -78,9 +78,9 @@ export class Stellar {
   }
 
   /** An unsigned USDC payment. Stargate never signs it and holds no key that could. */
-  buildPayment(payer: Horizon.AccountResponse, to: string, amount: string, expiresAt: Date): string {
+  buildPayment(payer: Horizon.AccountResponse, to: string, amount: string, expiresAt: Date): { xdr: string; maxTime: number } {
     const maxTime = Math.min(Math.floor(expiresAt.getTime() / 1000), Math.floor(Date.now() / 1000) + SIGNING_WINDOW_SECS);
-    return new TransactionBuilder(payer, {
+    const xdr = new TransactionBuilder(payer, {
       fee: MAX_FEE_STROOPS,
       networkPassphrase: this.config.networkPassphrase,
       timebounds: { minTime: 0, maxTime },
@@ -88,6 +88,7 @@ export class Stellar {
       .addOperation(Operation.payment({ destination: to, asset: new Asset('USDC', this.config.USDC_ISSUER), amount }))
       .build()
       .toXDR();
+    return { xdr, maxTime };
   }
 }
 

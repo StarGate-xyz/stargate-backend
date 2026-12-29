@@ -7,8 +7,10 @@ import type { CookieOptions, Request, Response } from 'express';
 import { z } from 'zod';
 import { Config, CONFIG } from './config';
 import { hashPassword, normalizeRecovery, randomToken, recoveryCode, sha256, verifyPassword } from './crypto';
+import type { PoolClient } from 'pg';
 import { Db, isUniqueViolation } from './db';
 import { ApiError, Zod } from './errors';
+import { GuessLimit } from './limits';
 
 export const COOKIE = 'sg_session';
 const SESSION_DAYS = 7;
@@ -54,9 +56,6 @@ const Register = z.object({ name: z.string().trim().min(1).max(100), email, pass
 const Login = z.object({ email, password: z.string().min(1).max(200) });
 const Reset = z.object({ email, recovery_code: z.string().min(1).max(100), new_password: password });
 
-// Credential guesses are limited per account, so many addresses can't share the work.
-const perAccount = { default: { limit: 10, ttl: 60_000, getTracker: (req: Record<string, any>) => `acct:${String(req.body?.email).toLowerCase().slice(0, 254)}` } };
-
 @Controller('auth')
 export class AuthController {
   // Checked when the account doesn't exist, so timing doesn't reveal which emails are registered.
@@ -69,10 +68,14 @@ export class AuthController {
   async register(@Body(new Zod(Register)) body: z.infer<typeof Register>, @Res({ passthrough: true }) res: Response) {
     const code = recoveryCode();
     try {
-      const merchant = (await this.db.one<Merchant>(
-        `INSERT INTO merchants AS m (name, email, password_hash, recovery_hash) VALUES ($1,$2,$3,$4) RETURNING ${MERCHANT_COLS}`,
-        [body.name, body.email, await hashPassword(body.password), sha256(normalizeRecovery(code))]))!;
-      await this.startSession(merchant.id, res);
+      const hash = await hashPassword(body.password);
+      const [merchant, token] = await this.db.tx(async (c) => {
+        const m = (await c.query<Merchant>(
+          `INSERT INTO merchants AS m (name, email, password_hash, recovery_hash) VALUES ($1,$2,$3,$4) RETURNING ${MERCHANT_COLS}`,
+          [body.name, body.email, hash, sha256(normalizeRecovery(code))])).rows[0]!;
+        return [m, await this.newSession(c, m.id)] as const;
+      });
+      this.setCookie(res, token);
       return { merchant, recovery_code: code };
     } catch (err) {
       if (isUniqueViolation(err)) throw new ApiError(409, 'EMAIL_TAKEN', 'An account with this email already exists.');
@@ -82,24 +85,24 @@ export class AuthController {
 
   @Post('login')
   @HttpCode(200)
-  @Throttle(perAccount)
+  @GuessLimit('email')
   async login(@Body(new Zod(Login)) body: z.infer<typeof Login>, @Res({ passthrough: true }) res: Response) {
     const row = await this.db.one<Merchant & { password_hash: string }>(
       `SELECT ${MERCHANT_COLS}, m.password_hash FROM merchants m WHERE m.email = $1`, [body.email]);
     const ok = await verifyPassword(body.password, row?.password_hash ?? (await this.decoy));
     if (!row || !ok) throw new ApiError(401, 'INVALID_CREDENTIALS', 'Email or password is incorrect.');
     const { password_hash: _, ...merchant } = row;
-    await this.startSession(merchant.id, res);
+    this.setCookie(res, await this.db.tx((c) => this.newSession(c, merchant.id)));
     return { merchant };
   }
 
   @Post('reset')
   @HttpCode(200)
-  @Throttle(perAccount)
+  @GuessLimit('email')
   async reset(@Body(new Zod(Reset)) body: z.infer<typeof Reset>, @Res({ passthrough: true }) res: Response) {
     const code = recoveryCode();
     const hash = await hashPassword(body.new_password);
-    const merchant = await this.db.tx(async (c) => {
+    const [merchant, token] = await this.db.tx(async (c) => {
       const m = (await c.query<Merchant>(
         `UPDATE merchants m SET password_hash = $1, recovery_hash = $2, updated_at = now()
          WHERE m.email = $3 AND m.recovery_hash = $4 RETURNING ${MERCHANT_COLS}`,
@@ -107,9 +110,9 @@ export class AuthController {
       if (!m) throw new ApiError(401, 'INVALID_RECOVERY_CODE', 'Email or recovery code is incorrect.');
       await c.query('DELETE FROM sessions WHERE merchant_id = $1', [m.id]);
       await c.query(`INSERT INTO audit_logs (merchant_id, action) VALUES ($1, 'password.reset')`, [m.id]);
-      return m;
+      return [m, await this.newSession(c, m.id)] as const;
     });
-    await this.startSession(merchant.id, res);
+    this.setCookie(res, token);
     return { merchant, recovery_code: code };
   }
 
@@ -125,11 +128,16 @@ export class AuthController {
     return { httpOnly: true, sameSite: 'lax', secure: this.config.NODE_ENV === 'production', path: '/' };
   }
 
-  private async startSession(merchantId: string, res: Response) {
+  /** Part of the caller's transaction: a new recovery code must never be saved without also being shown. */
+  private async newSession(c: PoolClient, merchantId: string): Promise<string> {
     const token = randomToken();
-    await this.db.query('DELETE FROM sessions WHERE merchant_id = $1 AND expires_at < now()', [merchantId]);
-    await this.db.query(`INSERT INTO sessions (token_hash, merchant_id, expires_at) VALUES ($1, $2, now() + make_interval(days => $3))`,
+    await c.query('DELETE FROM sessions WHERE merchant_id = $1 AND expires_at < now()', [merchantId]);
+    await c.query(`INSERT INTO sessions (token_hash, merchant_id, expires_at) VALUES ($1, $2, now() + make_interval(days => $3))`,
       [sha256(token), merchantId, SESSION_DAYS]);
+    return token;
+  }
+
+  private setCookie(res: Response, token: string) {
     res.cookie(COOKIE, token, { ...this.cookie(), maxAge: SESSION_DAYS * 86_400_000 });
   }
 }

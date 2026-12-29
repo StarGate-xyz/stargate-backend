@@ -1,11 +1,11 @@
-import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, OnApplicationShutdown } from '@nestjs/common';
 import { Pool, PoolClient, QueryResultRow, types } from 'pg';
 
 // BIGINT stays a string (pg's default); NUMERIC too, so money never becomes a float.
 types.setTypeParser(types.builtins.TIMESTAMPTZ, (v) => new Date(v).toISOString());
 
 @Injectable()
-export class Db implements OnModuleDestroy {
+export class Db implements OnApplicationShutdown {
   readonly pool: Pool;
 
   constructor(readonly url: string) {
@@ -36,7 +36,8 @@ export class Db implements OnModuleDestroy {
     }
   }
 
-  async onModuleDestroy() {
+  // Runs after the HTTP server has closed, so requests in progress can still finish.
+  async onApplicationShutdown() {
     await this.pool.end();
   }
 }

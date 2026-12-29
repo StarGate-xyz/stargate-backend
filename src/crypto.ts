@@ -1,20 +1,43 @@
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, scrypt as scryptCb, ScryptOptions, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, scrypt as scryptCb, timingSafeEqual } from 'node:crypto';
+import { ApiError } from './errors';
 
-const N = 2 ** 15;
-const OPTS: ScryptOptions = { N, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+// 32 MB and roughly 100 ms per hash. Tests use a token cost; the cost is stored with each hash.
+const COST = process.env.NODE_ENV === 'test' ? 2 ** 10 : 2 ** 15;
 
-const scrypt = (pw: string, salt: Buffer): Promise<Buffer> =>
-  new Promise((ok, fail) => scryptCb(pw.normalize('NFKC'), salt, 32, OPTS, (e, k) => (e ? fail(e) : ok(k))));
+/**
+ * Hashing shares Node's four worker threads with DNS and more, so a flood of logins must
+ * not take them all. Beyond a short queue, requests are turned away.
+ */
+const MAX_HASHING = 2;
+const MAX_WAITING = 64;
+let hashing = 0;
+const waiting: (() => void)[] = [];
+
+async function scrypt(pw: string, salt: Buffer, N: number): Promise<Buffer> {
+  if (hashing >= MAX_HASHING) {
+    if (waiting.length >= MAX_WAITING) throw new ApiError(503, 'BUSY', 'We are handling too many sign-ins right now. Try again in a moment.');
+    await new Promise<void>((go) => waiting.push(go)); // the slot is handed over, not released
+  } else {
+    hashing++;
+  }
+  try {
+    return await new Promise((ok, fail) => scryptCb(pw.normalize('NFKC'), salt, 32, { N, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }, (e, k) => (e ? fail(e) : ok(k))));
+  } finally {
+    const next = waiting.shift();
+    if (next) next();
+    else hashing--;
+  }
+}
 
 export async function hashPassword(pw: string): Promise<string> {
   const salt = randomBytes(16);
-  return `scrypt$${N}$${salt.toString('base64')}$${(await scrypt(pw, salt)).toString('base64')}`;
+  return `scrypt$${COST}$${salt.toString('base64')}$${(await scrypt(pw, salt, COST)).toString('base64')}`;
 }
 
 export async function verifyPassword(pw: string, stored: string): Promise<boolean> {
-  const [, , salt, hash] = stored.split('$');
-  if (!salt || !hash) return false;
-  return timingSafeEqual(await scrypt(pw, Buffer.from(salt, 'base64')), Buffer.from(hash, 'base64'));
+  const [, cost, salt, hash] = stored.split('$');
+  if (!cost || !salt || !hash) return false;
+  return timingSafeEqual(await scrypt(pw, Buffer.from(salt, 'base64'), Number(cost)), Buffer.from(hash, 'base64'));
 }
 
 /** For high-entropy random tokens only, never for passwords. */

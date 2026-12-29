@@ -1,16 +1,17 @@
 import { Body, Controller, Delete, Get, HttpCode, Inject, Param, Patch, Post, Put } from '@nestjs/common';
-import { Throttle } from '@nestjs/throttler';
 import { z } from 'zod';
 import { Auth, Me, Merchant, MERCHANT_COLS } from './auth';
 import { Config, CONFIG } from './config';
-import { randomToken, sha256, verifyPassword } from './crypto';
+import { normalizeRecovery, randomToken, recoveryCode, sha256, verifyPassword } from './crypto';
 import { Db } from './db';
 import { ApiError, notFound, Zod } from './errors';
+import { GuessLimit } from './limits';
 import { isAccountAddress, Stellar } from './stellar';
 
 export const Id = z.uuid();
 const Update = z.object({ name: z.string().trim().min(1).max(100).optional() });
 const Address = z.object({ stellar_address: z.string().trim().max(100), password: z.string().min(1).max(200) });
+const Password = z.object({ password: z.string().min(1).max(200) });
 const NewKey = z.object({ name: z.string().trim().min(1).max(100) });
 const KEY_COLS = 'id, name, prefix, last_used_at, created_at';
 
@@ -32,12 +33,9 @@ export class MerchantsController {
 
   /** Where the money goes. Needs the password again, so a stolen session can't redirect payments. */
   @Put('address')
-  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @GuessLimit('session')
   async setAddress(@Me() me: Merchant, @Body(new Zod(Address)) body: z.infer<typeof Address>) {
-    const row = await this.db.one<{ password_hash: string }>('SELECT password_hash FROM merchants WHERE id = $1', [me.id]);
-    if (!(await verifyPassword(body.password, row!.password_hash))) {
-      throw new ApiError(401, 'INVALID_CREDENTIALS', 'That password is incorrect.');
-    }
+    await this.confirmPassword(me, body.password);
     if (!isAccountAddress(body.stellar_address)) {
       throw new ApiError(422, 'INVALID_ADDRESS', 'Enter a Stellar account address that starts with G.');
     }
@@ -54,6 +52,26 @@ export class MerchantsController {
       return m;
     });
     return { merchant };
+  }
+
+  /** For a merchant who lost their code, or suspects someone else has it. */
+  @Post('recovery-code')
+  @HttpCode(200)
+  @GuessLimit('session')
+  async newRecoveryCode(@Me() me: Merchant, @Body(new Zod(Password)) body: z.infer<typeof Password>) {
+    await this.confirmPassword(me, body.password);
+    const code = recoveryCode();
+    await this.db.query(
+      `WITH m AS (UPDATE merchants SET recovery_hash = $2, updated_at = now() WHERE id = $1 RETURNING id)
+       INSERT INTO audit_logs (merchant_id, action) SELECT id, 'recovery_code.replaced' FROM m`, [me.id, sha256(normalizeRecovery(code))]);
+    return { recovery_code: code };
+  }
+
+  private async confirmPassword(me: Merchant, password: string) {
+    const row = await this.db.one<{ password_hash: string }>('SELECT password_hash FROM merchants WHERE id = $1', [me.id]);
+    if (await verifyPassword(password, row!.password_hash)) return;
+    await this.db.query(`INSERT INTO audit_logs (merchant_id, action) VALUES ($1, 'password.check_failed')`, [me.id]);
+    throw new ApiError(401, 'INVALID_CREDENTIALS', 'That password is incorrect.');
   }
 
   @Get('stats')

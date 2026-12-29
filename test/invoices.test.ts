@@ -65,6 +65,7 @@ describe('invoices', () => {
     await m.post('/invoices', { amount_usdc: '1', reference: '100% off' });
     const b = (await m.post('/invoices', { amount_usdc: '1', reference: 'plain' })).body.invoice;
     await m.post(`/invoices/${b.id}/cancel`);
+    await h.finishCancel(b.id);
     expect((await m.get('/invoices?q=%25')).body.invoices).toHaveLength(1);
     expect((await m.get('/invoices?status=cancelled')).body.invoices.map((i: any) => i.id)).toEqual([b.id]);
     expect((await m.get(`/invoices?q=${b.id.slice(0, 8)}`)).body.invoices).toHaveLength(1);
@@ -74,7 +75,9 @@ describe('invoices', () => {
   it('cancels only once, and never after payment', async () => {
     const m = await h.merchant();
     const { invoice: a } = (await m.post('/invoices', { amount_usdc: '1' })).body;
-    expect((await m.post(`/invoices/${a.id}/cancel`)).body.invoice.status).toBe('cancelled');
+    expect((await m.post(`/invoices/${a.id}/cancel`)).body.invoice).toMatchObject({ status: 'pending', cancelling: true });
+    expect((await m.post(`/invoices/${a.id}/cancel`)).status).toBe(200);
+    await h.finishCancel(a.id);
     expect((await m.post(`/invoices/${a.id}/cancel`)).body.error.code).toBe('INVOICE_NOT_PENDING');
     const { invoice: b } = (await m.post('/invoices', { amount_usdc: '2' })).body;
     const tx = await h.settle(b.id);
@@ -85,6 +88,14 @@ describe('invoices', () => {
     expect((await m.get('/merchants/me/stats')).body).toMatchObject({ paid_usdc: '2.0000000', paid_count: 1, pending_count: 0, attention_count: 0 });
   });
 
+  it('becomes paid, not cancelled, when the money had already landed', async () => {
+    const m = await h.merchant();
+    const { invoice } = (await m.post('/invoices', { amount_usdc: '1' })).body;
+    await m.post(`/invoices/${invoice.id}/cancel`);
+    await h.settle(invoice.id);
+    expect((await m.get(`/invoices/${invoice.id}`)).body.invoice).toMatchObject({ status: 'paid', cancelling: false });
+  });
+
   it('cannot be marked paid without a matching ledger payment, whoever asks', async () => {
     const m = await h.merchant();
     const { invoice } = (await m.post('/invoices', { amount_usdc: '3' })).body;
@@ -92,6 +103,7 @@ describe('invoices', () => {
     await expect(h.settle(invoice.id, '2.9999999')).rejects.toThrow(/no matched ledger payment/);
     await expect(h.db.query(`UPDATE invoices SET amount_usdc = 1 WHERE id = $1`, [invoice.id])).rejects.toThrow(/immutable/);
     await m.post(`/invoices/${invoice.id}/cancel`);
+    await h.finishCancel(invoice.id);
     await expect(h.settle(invoice.id)).rejects.toThrow(/already cancelled/);
   });
 });
@@ -103,7 +115,7 @@ describe('checkout', () => {
     const i = await setup();
     const { body } = await h.client().get(`/checkout/${i.id}`);
     expect(Object.keys(body.invoice).sort()).toEqual(
-      ['amount_usdc', 'description', 'expires_at', 'id', 'merchant_name', 'muxed_address', 'paid_at', 'payment_tx_hash', 'status']);
+      ['amount_usdc', 'cancelling', 'description', 'expires_at', 'id', 'merchant_name', 'muxed_address', 'paid_at', 'payment_tx_hash', 'status']);
     expect(JSON.stringify(body)).not.toContain('private-ref');
     expect((await h.client().get('/checkout/not-a-uuid')).status).toBe(400);
     expect((await h.client().get('/checkout/00000000-0000-4000-8000-000000000000')).status).toBe(404);
@@ -155,9 +167,36 @@ describe('checkout', () => {
     const a = await setup();
     await h.settle(a.id);
     expect(await tryPay(a.id)).toBe('INVOICE_NOT_PAYABLE');
+    const c = await setup();
+    await h.db.query(`UPDATE invoices SET cancel_requested_at = now() WHERE id = $1`, [c.id]);
+    expect(await tryPay(c.id)).toBe('INVOICE_NOT_PAYABLE');
+    expect((await h.client().get(`/checkout/${c.id}`)).body.invoice.cancelling).toBe(true);
     const b = await setup();
     await h.db.query(`UPDATE invoices SET expires_at = now() WHERE id = $1`, [b.id]);
     expect(await tryPay(b.id)).toBe('INVOICE_NOT_PAYABLE');
+  });
+
+  it('records how long a handed-out transaction can land, and hands out none if a cancel got in first', async () => {
+    const i = await setup();
+    const { body } = await h.client().post(`/checkout/${i.id}/prepare`, { payer: newAddress() });
+    const max = Number(new Transaction(body.xdr, body.network_passphrase).timeBounds!.maxTime);
+    expect(await h.db.one(`SELECT extract(epoch FROM prepared_until)::int AS t FROM invoices WHERE id = $1`, [i.id])).toEqual({ t: max });
+    vi.mocked(h.stellar.loadAccount).mockImplementationOnce(async (a) => {
+      await h.db.query(`UPDATE invoices SET cancel_requested_at = now() WHERE id = $1`, [i.id]);
+      return account(a, '1000');
+    });
+    const late = await h.client().post(`/checkout/${i.id}/prepare`, { payer: newAddress() });
+    expect(late.body).toEqual({ error: { code: 'INVOICE_NOT_PAYABLE', message: expect.any(String) } });
+  });
+
+  it('limits open streams per IP and frees them on disconnect', async () => {
+    const i = await setup();
+    const open = (ac: AbortController) => fetch(`${h.base}/api/v1/checkout/${i.id}/events`, { signal: ac.signal, headers: { 'x-forwarded-for': '10.9.9.9' } });
+    const acs = Array.from({ length: 20 }, () => new AbortController());
+    expect((await Promise.all(acs.map(open))).every((r) => r.status === 200)).toBe(true);
+    expect((await open(new AbortController())).status).toBe(503);
+    acs.forEach((a) => a.abort());
+    await vi.waitFor(async () => { const ac = new AbortController(); const r = await open(ac); ac.abort(); expect(r.status).toBe(200); });
   });
 
   it('streams the status change and then closes', async () => {

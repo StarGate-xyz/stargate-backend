@@ -24,7 +24,7 @@ const List = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(25),
 });
 
-const COLS = `id, amount_usdc, description, reference, status, muxed_address, destination,
+const COLS = `id, amount_usdc, description, reference, status, (status = 'pending' AND cancel_requested_at IS NOT NULL) AS cancelling, muxed_address, destination,
   expires_at, paid_at, payer, payment_tx_hash, created_at`;
 
 @Injectable()
@@ -131,7 +131,8 @@ export class InvoicesController {
   @HttpCode(200)
   async cancel(@Me() me: Merchant, @Param('id', new Zod(Id)) id: string) {
     const row = await this.db.one<{ id: string }>(
-      `UPDATE invoices SET status = 'cancelled' WHERE id = $1 AND merchant_id = $2 AND status = 'pending' RETURNING ${COLS}`, [id, me.id]);
+      // The reconciler finishes the cancel, once it knows no payment got there first.
+      `UPDATE invoices SET cancel_requested_at = coalesce(cancel_requested_at, now()) WHERE id = $1 AND merchant_id = $2 AND status = 'pending' RETURNING ${COLS}`, [id, me.id]);
     if (row) return { invoice: this.invoices.present(row) };
     await this.invoices.get(me.id, id);
     throw new ApiError(409, 'INVOICE_NOT_PENDING', 'Only a pending invoice can be cancelled.');

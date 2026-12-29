@@ -82,6 +82,11 @@ export class Harness {
     return Object.assign(c, { email, id: r.body.merchant.id as string, address, recovery: r.body.recovery_code as string });
   }
 
+  /** What the reconciler does once it has read the ledger past a cancel request. */
+  async finishCancel(invoiceId: string) {
+    await this.db.query(`UPDATE invoices SET status = 'cancelled' WHERE id = $1 AND cancel_requested_at IS NOT NULL`, [invoiceId]);
+  }
+
   /** What the reconciler does when a payment matches. */
   async settle(invoiceId: string, amount?: string) {
     const tx = randomBytes(32).toString('hex');
@@ -94,6 +99,13 @@ export class Harness {
     });
     return tx;
   }
+}
+
+/** Many requests, a few at a time. */
+export async function burst<T>(n: number, fn: (i: number) => Promise<T>): Promise<T[]> {
+  const out: T[] = [];
+  for (let i = 0; i < n; i += 25) out.push(...(await Promise.all(Array.from({ length: Math.min(25, n - i) }, (_, k) => fn(i + k)))));
+  return out;
 }
 
 export interface Reply { status: number; body: any; headers: Headers }

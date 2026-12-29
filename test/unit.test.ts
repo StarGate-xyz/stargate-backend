@@ -28,6 +28,12 @@ describe('compliance status', () => {
 });
 
 describe('secrets', () => {
+  it('sheds load instead of queueing hashes without limit', async () => {
+    const all = await Promise.allSettled(Array.from({ length: 80 }, () => hashPassword('x')));
+    expect(all.filter((r) => r.status === 'rejected')).toHaveLength(80 - 2 - 64);
+    await expect(hashPassword('x')).resolves.toMatch(/^scrypt/);
+  });
+
   it('hashes passwords and detects tampered ciphertext', async () => {
     const stored = await hashPassword('pässword one');
     expect(await verifyPassword('pässword one', stored)).toBe(true);

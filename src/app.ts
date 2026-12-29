@@ -11,12 +11,13 @@ import { Config, CONFIG } from './config';
 import { Db } from './db';
 import { ApiError, ErrorFilter } from './errors';
 import { Invoices, InvoicesController } from './invoices';
+import { throttlers } from './limits';
 import { ApiKeysController, MerchantsController } from './merchants';
 import { Stellar } from './stellar';
 import { WebhooksController, WebhookWorker } from './webhooks';
 
 @Controller('health')
-@SkipThrottle()
+@SkipThrottle({ default: true })
 export class HealthController {
   constructor(@Inject(Db) private readonly db: Db) {}
 
@@ -35,7 +36,7 @@ export class HealthController {
 
 export async function createApp(config: Config): Promise<NestExpressApplication> {
   @Module({
-    imports: [ThrottlerModule.forRoot([{ ttl: 60_000, limit: 300 }])],
+    imports: [ThrottlerModule.forRoot(throttlers)],
     controllers: [
       HealthController, AuthController, MerchantsController, ApiKeysController, InvoicesController, CheckoutController, WebhooksController,
     ],

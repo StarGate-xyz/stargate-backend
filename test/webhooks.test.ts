@@ -2,6 +2,7 @@ import { createHmac } from 'node:crypto';
 import { createServer, IncomingHttpHeaders, Server } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { encrypt } from '../src/crypto';
 import { checkWebhookUrl, isPublicAddress, sendWebhook } from '../src/webhook-sender';
 import { BACKOFF_SECS, WebhookWorker } from '../src/webhooks';
 import { Harness } from './helpers';
@@ -59,6 +60,7 @@ describe('delivery', () => {
   it('only sends subscribed events', async () => {
     const { m, invoice } = await setup(['invoice.paid']);
     await m.post(`/invoices/${invoice.id}/cancel`);
+    await h.finishCancel(invoice.id);
     expect(await worker().tick()).toBe(0);
   });
 
@@ -106,6 +108,7 @@ describe('delivery', () => {
   it('signs with both secrets for 24 hours after a rotation', async () => {
     const { m, webhook, secret } = await setup();
     const next = (await m.post(`/webhooks/${webhook.id}/rotate-secret`)).body.secret;
+    expect((await m.post(`/webhooks/${webhook.id}/rotate-secret`)).body.error.code).toBe('ROTATION_IN_PROGRESS');
     await m.post(`/webhooks/${webhook.id}/test`);
     await worker().tick();
     expect([valid(secret, got[0]!), valid(next, got[0]!)]).toEqual([true, true]);
@@ -114,6 +117,26 @@ describe('delivery', () => {
     await worker().tick();
     expect([valid(secret, got[1]!), valid(next, got[1]!)]).toEqual([false, true]);
     expect(JSON.stringify(await h.db.query('SELECT * FROM webhooks'))).not.toContain(next);
+  });
+
+  it('does not let one merchant with a backlog hold up another', async () => {
+    const [slow, other] = [await setup(), await setup()];
+    await h.db.query(`INSERT INTO webhook_deliveries (webhook_id, event_type, payload, next_attempt_at)
+      SELECT $1, 'webhook.test', '{"from":"slow"}', now() - interval '1 hour' FROM generate_series(1, 200)`, [slow.webhook.id]);
+    await other.m.post(`/webhooks/${other.webhook.id}/test`);
+    expect(await worker().tick()).toBe(6);
+    expect(got.filter((r) => r.body.includes('slow'))).toHaveLength(5);
+  });
+
+  it('counts an unreadable secret as a failed attempt', async () => {
+    const { m, webhook } = await setup();
+    await h.db.query(`UPDATE webhooks SET secret_enc = $1 WHERE id = $2`, [encrypt('x', 'ef'.repeat(32)), webhook.id]);
+    await m.post(`/webhooks/${webhook.id}/test`);
+    await worker().tick();
+    expect(got).toHaveLength(0);
+    const [d] = (await m.get(`/webhooks/${webhook.id}/deliveries`)).body.deliveries;
+    expect(d).toMatchObject({ status: 'pending', attempts: 1, last_error: expect.stringContaining('secret') });
+    expect(Date.parse(d.next_attempt_at)).toBeLessThan(Date.now() + 15_000);
   });
 
   it('belongs to one merchant', async () => {

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { account, Harness, newAddress, PASSWORD } from './helpers';
+import { account, burst, Harness, newAddress, PASSWORD } from './helpers';
 
 const h = new Harness();
 beforeAll(() => h.start());
@@ -49,11 +49,56 @@ describe('accounts', () => {
     expect((await h.client().post('/auth/login', { email: m.email, password: next })).status).toBe(200);
   });
 
-  it('limits password guesses per account across IP addresses', async () => {
+  const count429 = (rs: { status: number }[]) => rs.filter((r) => r.status === 429).length;
+  const guess = (c: ReturnType<typeof h.client>, email: string) => c.post('/auth/login', { email, password: 'guess guess' });
+
+  it('limits guesses at one account without locking its owner out', async () => {
     const m = await h.merchant(null);
-    const codes = [];
-    for (let i = 0; i < 12; i++) codes.push((await h.client().post('/auth/login', { email: m.email, password: 'guess guess' })).status);
-    expect(codes.filter((s) => s === 429)).toHaveLength(2);
+    const attacker = h.client();
+    const tries = [];
+    for (let i = 0; i < 12; i++) tries.push(await guess(attacker, i % 2 ? m.email : m.email.toUpperCase()));
+    expect(count429(tries)).toBe(2);
+    expect((await h.client().post('/auth/login', { email: m.email, password: PASSWORD })).status).toBe(200);
+  });
+
+  it('limits one client trying many accounts, and many clients trying one account', async () => {
+    const sprayer = h.client();
+    expect(count429(await burst(33, (i) => guess(sprayer, `u${i}@example.com`)))).toBe(3);
+    const m = await h.merchant(null);
+    expect(count429(await burst(103, () => guess(h.client(), m.email)))).toBe(3);
+  });
+
+  it('never saves a new recovery code it could not show', async () => {
+    const m = await h.merchant(null);
+    await h.db.query('ALTER TABLE sessions ADD CONSTRAINT broken CHECK (false) NOT VALID');
+    try {
+      expect((await h.client().post('/auth/reset', { email: m.email, recovery_code: m.recovery, new_password: 'another password' })).status).toBe(500);
+      expect((await h.client().post('/auth/register', { name: 'x', email: 'half@example.com', password: PASSWORD })).status).toBe(500);
+    } finally {
+      await h.db.query('ALTER TABLE sessions DROP CONSTRAINT broken');
+    }
+    expect((await h.client().post('/auth/reset', { email: m.email, recovery_code: m.recovery, new_password: 'another password' })).status).toBe(200);
+    expect((await h.client().post('/auth/register', { name: 'x', email: 'half@example.com', password: PASSWORD })).status).toBe(201);
+  });
+
+  it('replaces a recovery code for someone who knows the password', async () => {
+    const m = await h.merchant(null);
+    expect((await m.post('/merchants/me/recovery-code', { password: 'not the password' })).status).toBe(401);
+    const { recovery_code } = (await m.post('/merchants/me/recovery-code', { password: PASSWORD })).body;
+    const reset = (code: string) => h.client().post('/auth/reset', { email: m.email, recovery_code: code, new_password: 'another password' });
+    expect((await reset(m.recovery)).status).toBe(401);
+    expect((await reset(recovery_code)).status).toBe(200);
+  });
+
+  it('limits password guesses made with a stolen session, from any IP', async () => {
+    const m = await h.merchant(null);
+    const results = await burst(103, () => {
+      const thief = h.client();
+      thief.cookie = m.cookie;
+      return thief.put('/merchants/me/address', { stellar_address: newAddress(), password: 'guess guess' });
+    });
+    expect(count429(results)).toBe(3);
+    expect(await h.db.one(`SELECT count(*)::int AS n FROM audit_logs WHERE merchant_id = $1 AND action = 'password.check_failed'`, [m.id])).toEqual({ n: 100 });
   });
 
   it('refuses cross-site writes and expired sessions', async () => {
@@ -80,7 +125,7 @@ describe('payout address', () => {
     expect((await put(newAddress())).body.error.code).toBe('NO_USDC_TRUSTLINE');
     const a = newAddress();
     expect((await put(a)).body.merchant.stellar_address).toBe(a);
-    expect(await h.db.one(`SELECT detail FROM audit_logs WHERE merchant_id = $1`, [m.id])).toEqual({ detail: { from: null, to: a } });
+    expect(await h.db.one(`SELECT detail FROM audit_logs WHERE merchant_id = $1 AND action = 'address.changed'`, [m.id])).toEqual({ detail: { from: null, to: a } });
   });
 });
 

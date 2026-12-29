@@ -49,6 +49,10 @@ CREATE TABLE invoices (
   destination       TEXT NOT NULL,
   muxed_address     TEXT NOT NULL,
   expires_at        TIMESTAMPTZ NOT NULL,
+  -- A cancel is a request until the reconciler has read the ledger past both of these.
+  -- Otherwise a payment that already landed could be cancelled before anyone saw it.
+  cancel_requested_at TIMESTAMPTZ,
+  prepared_until    TIMESTAMPTZ, -- last moment a transaction we handed out can still land
   paid_at           TIMESTAMPTZ,
   payer             TEXT,
   payment_tx_hash   TEXT,
@@ -56,6 +60,7 @@ CREATE TABLE invoices (
 );
 CREATE INDEX invoices_merchant_created ON invoices (merchant_id, created_at DESC, id DESC);
 CREATE INDEX invoices_pending_expiry ON invoices (expires_at) WHERE status = 'pending';
+CREATE INDEX invoices_cancelling ON invoices (cancel_requested_at) WHERE status = 'pending' AND cancel_requested_at IS NOT NULL;
 
 -- Every USDC payment seen on the ledger that carries one of our muxed ids.
 -- paging_token is the reconciler's idempotency key.

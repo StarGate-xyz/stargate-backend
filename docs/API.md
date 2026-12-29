@@ -18,6 +18,7 @@ Errors always look like `{ "error": { "code": "INVOICE_NOT_FOUND", "message": "H
 | `GET /merchants/me` | cookie | → `{merchant}` |
 | `PATCH /merchants/me` | cookie | `{name?}` → `{merchant}` |
 | `PUT /merchants/me/address` | cookie | `{stellar_address, password}` → `{merchant}`. The account must exist and hold a USDC trustline. `401 INVALID_CREDENTIALS`, `422 INVALID_ADDRESS`, `422 ACCOUNT_NOT_FOUND`, `422 NO_USDC_TRUSTLINE`, `503 HORIZON_UNAVAILABLE` |
+| `POST /merchants/me/recovery-code` | cookie | `{password}` → `{recovery_code}`. Replaces the old code. `401 INVALID_CREDENTIALS` |
 | `GET /merchants/me/stats` | cookie | → `{paid_usdc, paid_count, pending_count, attention_count, has_api_key, has_webhook}`. `attention_count` = payments that arrived but did not settle an invoice |
 
 `merchant` = `{id, name, email, stellar_address: string|null, created_at}`
@@ -29,9 +30,9 @@ Errors always look like `{ "error": { "code": "INVOICE_NOT_FOUND", "message": "H
 | `POST /invoices` | `{amount_usdc, description?, reference?, expires_in_minutes?}` (default 60, 5–43200; description ≤ 500, reference ≤ 100) → `201 {invoice}`. Optional `Idempotency-Key` header: a replay returns the original invoice; the same key with a different body is `409 IDEMPOTENCY_CONFLICT`. `409 PAYOUT_ADDRESS_REQUIRED` until the merchant has an address |
 | `GET /invoices?status=&q=&cursor=&limit=` | → `{invoices, next_cursor: string|null}`. `q` matches reference, description or id prefix. limit ≤ 100, default 25 |
 | `GET /invoices/:id` | → `{invoice, payments}` |
-| `POST /invoices/:id/cancel` | → `{invoice}`. `409 INVOICE_NOT_PENDING` |
+| `POST /invoices/:id/cancel` | → `{invoice}` with `cancelling: true`. Checkout stops at once, and the status becomes `cancelled` when the reconciler confirms no payment was already on its way (usually under a minute, up to about 6 if a payer was signing). If one was, the invoice becomes `paid` instead. `409 INVOICE_NOT_PENDING` |
 
-`invoice` = `{id, amount_usdc, description, reference, status, muxed_address, destination, payment_url, expires_at, paid_at, payer, payment_tx_hash, created_at}`
+`invoice` = `{id, amount_usdc, description, reference, status, cancelling, muxed_address, destination, payment_url, expires_at, paid_at, payer, payment_tx_hash, created_at}`
 `status` = `pending | paid | expired | cancelled`. An invoice past `expires_at` can stay `pending` for a short time, until the reconciler has confirmed no payment landed in time.
 `payments` = `[{tx_hash, payer, amount_usdc, outcome, ledger_closed_at}]`, `outcome` = `matched | amount_mismatch | late | not_pending | sender_blocked`
 
@@ -39,9 +40,9 @@ Errors always look like `{ "error": { "code": "INVOICE_NOT_FOUND", "message": "H
 
 | Method and path | Result |
 | --- | --- |
-| `GET /checkout/:id` | `{invoice: {id, merchant_name, amount_usdc, description, status, muxed_address, expires_at, paid_at, payment_tx_hash}, network: {name: "testnet"|"public", passphrase, horizon_url, usdc_issuer}}` |
+| `GET /checkout/:id` | `{invoice: {id, merchant_name, amount_usdc, description, status, cancelling, muxed_address, expires_at, paid_at, payment_tx_hash}, network: {name: "testnet"|"public", passphrase, horizon_url, usdc_issuer}}` |
 | `POST /checkout/:id/prepare` | `{payer: "G…"}` → `{xdr, network_passphrase}`: an **unsigned** transaction. The payer is screened before anything is built. `409 INVOICE_NOT_PAYABLE`, `403 PAYER_BLOCKED`, `422 INVALID_ADDRESS`, `422 PAYER_ACCOUNT_NOT_FOUND`, `422 PAYER_NO_USDC_TRUSTLINE`, `422 PAYER_INSUFFICIENT_USDC`, `503 COMPLIANCE_UNAVAILABLE`, `503 HORIZON_UNAVAILABLE` |
-| `GET /checkout/:id/events` | Server-sent events. `event: status`, data `{"status":"paid"}`, sent on connect and on each change. A comment line every 15 s. The stream closes after a final status |
+| `GET /checkout/:id/events` | Server-sent events. `event: status`, data `{"status":"paid"}`, sent on connect and on each change. A comment line every 15 s. The stream closes after a final status, or after 15 minutes (`EventSource` reconnects by itself). At most 20 per IP |
 
 The payer signs in their own wallet and the browser submits straight to Horizon. No endpoint can mark an invoice paid.
 
@@ -56,7 +57,7 @@ The payer signs in their own wallet and the browser submits straight to Horizon.
 | `GET /webhooks` | `{webhooks: [{id, url, events, created_at}]}` |
 | `POST /webhooks` | `{url, events}` → `201 {webhook, secret}` (secret shown once). `422 WEBHOOK_URL_REJECTED` for private or unresolvable hosts, or non-https |
 | `DELETE /webhooks/:id` | `204` |
-| `POST /webhooks/:id/rotate-secret` | `{secret}`. The old secret keeps signing too for 24 h |
+| `POST /webhooks/:id/rotate-secret` | `{secret}`. The old secret keeps signing too for 24 h. `409 ROTATION_IN_PROGRESS` during that time; if a secret has leaked, delete the endpoint and add it again |
 | `POST /webhooks/:id/test` | `202 {delivery}`, queues a `webhook.test` event |
 | `GET /webhooks/:id/deliveries` | `{deliveries: [{id, event_type, invoice_id, status, attempts, response_code, last_error, next_attempt_at, delivered_at, created_at}]}`, latest 50. `status` = `pending | delivered | dead` |
 | `POST /webhooks/deliveries/:id/retry` | `202 {delivery}`. Only for `dead`, otherwise `409 DELIVERY_NOT_DEAD` |
