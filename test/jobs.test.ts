@@ -1,4 +1,4 @@
-import { Address, Keypair, nativeToScVal, xdr } from '@stellar/stellar-sdk';
+import { Address, Keypair, nativeToScVal, SorobanDataBuilder, StrKey, Transaction, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../src/errors';
 import { Jobs } from '../src/jobs';
@@ -244,6 +244,46 @@ describe('reading the contract', () => {
     };
     return xdr.ScVal.scvMap(Object.entries(fields).map(([k, val]) => new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol(k), val })));
   };
+  /** Answers the reads and the simulation behind one prepared step. */
+  async function preparing(simulation: object, run: (c: LockContract) => Promise<void>, minResourceFee = '29482') {
+    const server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (d) => (body += d)).on('end', () => {
+        const { id, method, params } = JSON.parse(body);
+        const result = method === 'getLedgerEntries' ? { latestLedger: 2, entries: [{ key: params.keys[0], lastModifiedLedgerSeq: 1, xdr: ACCOUNT }] }
+          : { latestLedger: 2, events: [], minResourceFee, ...simulation };
+        res.setHeader('content-type', 'application/json').end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+      });
+    });
+    await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
+    try { await run(new LockContract({ ...h.config, SOROBAN_RPC_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}` })); } finally { server.close(); }
+  }
+  // Account 7 with sequence number 41, as the ledger stores it.
+  const signer = StrKey.encodeEd25519PublicKey(Buffer.alloc(32, 7));
+  const ACCOUNT = Buffer.concat([
+    Buffer.alloc(4), Buffer.alloc(4), Buffer.alloc(32, 7), Buffer.from('000000003b9aca00', 'hex'), Buffer.from('0000000000000029', 'hex'),
+    Buffer.alloc(4), Buffer.alloc(4), Buffer.alloc(4), Buffer.alloc(4), Buffer.from('01000000', 'hex'), Buffer.alloc(4), Buffer.alloc(4),
+  ]).toString('base64');
+  const estimate = (fee: string) => new SorobanDataBuilder().setResources(1_000_000, 0, 812).setResourceFee(fee).build().toXDR('base64');
+  const answer = [{ auth: [], xdr: xdr.ScVal.scvVoid().toXDR('base64') }];
+
+  it('allows for more writing than the simulation says, because it can say too little', async () =>
+    preparing({ transactionData: estimate('29482'), results: answer }, async (c) => {
+      const { xdr: ready } = await c.prepare(LOCK, 'approve', terms, signer);
+      const tx = TransactionBuilder.fromXDR(ready, h.config.networkPassphrase) as Transaction;
+      const data = tx.toEnvelope() as unknown as { v1: { tx: { ext: { sorobanData: xdr.SorobanTransactionData } } } };
+      const { resources, resourceFee } = data.v1.tx.ext.sorobanData;
+      expect([resources.writeBytes, resources.instructions, resourceFee]).toEqual([1_836, 1_100_000, 129_482n]);
+      expect(Number(tx.fee)).toBeGreaterThanOrEqual(129_482);
+      expect(tx.source).toBe(signer);
+    }));
+
+  it('turns the contract’s refusals into plain words, and stops at a high fee', async () => {
+    await preparing({ error: 'HostError: Error(Contract, #6)' }, (c) => expect(c.prepare(LOCK, 'lock', terms, signer)).rejects.toMatchObject({ code: 'ACTION_NOT_ALLOWED', message: 'Something is already locked for this job.' }));
+    await preparing({ error: 'HostError: Error(WasmVm, InvalidAction)' }, (c) => expect(c.prepare(LOCK, 'lock', terms, signer)).rejects.toMatchObject({ code: 'ACTION_FAILED' }));
+    await preparing({ transactionData: estimate('10000001'), results: answer }, (c) => expect(c.prepare(LOCK, 'approve', terms, signer)).rejects.toMatchObject({ code: 'FEE_TOO_HIGH' }), '10000001');
+  });
+
   it('decodes a stored lock, and refuses states it does not know', () => {
     expect(decodeLock(stored())).toEqual({
       client, locked_at: 10, deliver_by: 20, status: 'delivered', delivered_at: 15, disputed_at: undefined,

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import { Address, BASE_FEE, Contract, Keypair, nativeToScVal, rpc, scValToNative, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
+import { Address, BASE_FEE, Contract, Keypair, nativeToScVal, rpc, scValToNative, SorobanDataBuilder, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
 import { Config, CONFIG } from './config';
 import { ApiError } from './errors';
 import { twice, withTimeout } from './stellar';
@@ -8,6 +8,8 @@ import { twice, withTimeout } from './stellar';
 const SIGNING_WINDOW_SECS = 300;
 /** The most a signer can be charged for one step: 1 XLM. It is usually a small fraction of that. */
 const MAX_FEE_STROOPS = 10_000_000n;
+/** Pays for the margin below: 0.01 XLM. */
+const MARGIN_FEE_STROOPS = 100_000n;
 /** RPC servers accept up to 200 keys in one read. */
 export const MAX_READ = 200;
 
@@ -134,6 +136,15 @@ export class LockContract {
       this.log.error(`${method} simulation failed: ${sim.error.slice(0, 500)}`);
       throw new ApiError(422, 'ACTION_FAILED', 'The Stellar network refused this step. Nothing was sent.');
     }
+    /*
+     * When a share can't be delivered, the simulation leaves the contract's own balance entry
+     * (224 bytes) out of its write estimate, and the network then refuses the whole call. State
+     * can also change between now and the signature. So allow for more; unused fees come back.
+     */
+    const { instructions, diskReadBytes, writeBytes } = sim.transactionData.build().resources;
+    sim.transactionData = new SorobanDataBuilder(sim.transactionData.build())
+      .setResources(Math.ceil(instructions * 1.1), diskReadBytes, writeBytes + 1_024)
+      .setResourceFee(sim.transactionData.build().resourceFee + MARGIN_FEE_STROOPS);
     const ready = rpc.assembleTransaction(tx, sim).build();
     if (BigInt(ready.fee) > MAX_FEE_STROOPS) {
       this.log.error(`${method} would cost ${ready.fee} stroops`);
