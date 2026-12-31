@@ -1,0 +1,31 @@
+[package]
+name = "stargate-reconciler"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+publish = false
+description = "Watches the Stellar ledger and settles Stargate invoices"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+fastrand = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "http2"] }
+rust_decimal = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "rust_decimal", "chrono"] }
+stellar-strkey = "0.0.13"
+stellar-xdr = { version = "28", default-features = false, features = ["std", "base64"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = "1"
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["query"] }
+
+[profile.release]
+lto = "thin"
+strip = true
