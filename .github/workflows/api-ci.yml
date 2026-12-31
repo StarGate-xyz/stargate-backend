@@ -1,0 +1,48 @@
+name: api-ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 15
+    env:
+      TEST_DATABASE_URL: postgres://postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Image builds, migrates and serves
+        run: |
+          docker build -t api .
+          docker run -d --name api --network host -e PORT=3001 \
+            -e DATABASE_URL=postgres://postgres@localhost:5432/postgres -e APP_URL=https://app.example \
+            -e HORIZON_URL=https://horizon-testnet.stellar.org -e SOROBAN_RPC_URL=https://soroban-testnet.stellar.org \
+            -e USDC_ISSUER=GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5 \
+            -e COMPLIANCE_CONTRACT_ID=CDL7YB6VKSUX6IAIE2EXIBUIFZIVXEGWEBYZZ62IHPUHPNFAWFM4TOX2 \
+            -e LOCK_CONTRACT_ID=CCO2IEA63JKH5RN6FUWK7VOEHJSEEEAVASA7DU2D66X2DYMMIAA3CG32 \
+            -e LOCK_REFEREE=GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5 \
+            -e ENCRYPTION_KEY=$(openssl rand -hex 32) api
+          curl --retry 20 --retry-delay 1 --retry-all-errors -fsS http://localhost:3001/health || { docker logs api; exit 1; }
+          docker stop -t 10 api && [ "$(docker inspect -f '{{.State.ExitCode}}' api)" != 137 ]
