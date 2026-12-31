@@ -1,4 +1,4 @@
-import { Networks, StrKey } from '@stellar/stellar-sdk';
+import { Keypair, Networks, StrKey } from '@stellar/stellar-sdk';
 import { z } from 'zod';
 
 const url = z.url().transform((v) => v.replace(/\/+$/, ''));
@@ -46,6 +46,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   }
   if (parsed.data.NODE_ENV === 'production' && parsed.data.ALLOW_PRIVATE_WEBHOOKS) {
     throw new Error('ALLOW_PRIVATE_WEBHOOKS cannot be enabled in production');
+  }
+  const { KEEPER_SECRET: keeper, LOCK_REFEREE: referee } = parsed.data;
+  if (keeper && Keypair.fromSecret(keeper).publicKey() === referee) {
+    throw new Error('KEEPER_SECRET must not be the referee’s key: this service would then decide disputes');
   }
   return {
     ...parsed.data,

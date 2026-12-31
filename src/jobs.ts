@@ -16,6 +16,8 @@ const SYNC_MS = 10_000;
 /** A page view re-reads the ledger, but not more often than this for one job. */
 const FRESH_MS = 3_000;
 
+/** Older than this, a read of the ledger no longer proves that the money is there. */
+const STALE_MS = 120_000;
 /** A wallet that couldn't receive a share probably still can't a minute later. */
 const RETRY_MS = { claim: 60_000, split: 60_000, withdraw: 3_600_000 };
 
@@ -38,7 +40,7 @@ const SIGNER: Partial<Record<z.infer<typeof Prepare>['action'], 'client' | 'free
 
 export interface Job {
   id: string; title: string; amount_usdc: string; freelancer: string; referee: string; contract_id: string; deliver_days: number; review_secs: number;
-  status: string; outcome: string | null; problem: string | null; client: string | null; synced_at: string | null;
+  status: string; outcome: string | null; problem: string | null; client: string | null; deliver_by: string | null; synced_at: string | null;
 }
 const COLS = `id, title, amount_usdc, freelancer, referee, contract_id, deliver_days, review_secs, status, outcome, problem, client,
   locked_at, deliver_by, delivered_at, delivered_at + make_interval(secs => review_secs) AS review_ends,
@@ -74,7 +76,7 @@ export class Jobs implements OnModuleInit, OnModuleDestroy {
   private schedule() {
     if (this.stopped) return;
     this.timer = setTimeout(() => {
-      this.syncOpen().then(() => this.payOutSilent()).catch((err: Error) => this.log.error(`sync failed: ${err.message}`)).finally(() => this.schedule());
+      this.syncOpen().catch((err: Error) => this.log.error(`sync failed: ${err.message}`)).then(() => this.payOutSilent()).catch((err: Error) => this.log.error(`payouts failed: ${err.message}`)).finally(() => this.schedule());
     }, SYNC_MS);
   }
 
@@ -83,7 +85,7 @@ export class Jobs implements OnModuleInit, OnModuleDestroy {
     const jobs = await this.db.query<Job>(
       `SELECT ${COLS} FROM jobs
        WHERE status IN ('locked','delivered','disputed') OR freelancer_due > 0 OR client_due > 0
-          OR (status = 'waiting' AND problem IS NULL AND prepared_at > now() - interval '1 hour')
+          OR problem IS NOT NULL OR (status = 'waiting' AND prepared_at > now() - interval '1 hour')
        ORDER BY synced_at NULLS FIRST LIMIT ${MAX_READ}`);
     await this.sync(jobs);
   }
@@ -101,7 +103,9 @@ export class Jobs implements OnModuleInit, OnModuleDestroy {
           OR freelancer_due > 0 OR client_due > 0
        ORDER BY status = 'settled', delivered_at LIMIT 500`, [now / 1000]);
     for (const [key, at] of this.tried) if (at < now - RETRY_MS.withdraw) this.tried.delete(key);
-    const next = due.find((d) => now - (this.tried.get(`${d.id} ${d.step}`) ?? -Infinity) >= RETRY_MS[d.step]);
+    // Whoever waited longest since our last try goes first, so a few that keep failing can't block the rest.
+    const last = (d: (typeof due)[number]) => this.tried.get(`${d.id} ${d.step}`) ?? 0;
+    const next = due.filter((d) => now - last(d) >= RETRY_MS[d.step]).sort((a, b) => last(a) - last(b))[0];
     if (!next) return;
     this.tried.set(`${next.id} ${next.step}`, now);
     try {
@@ -120,7 +124,9 @@ export class Jobs implements OnModuleInit, OnModuleDestroy {
       const lock = locks.get(job.id);
       try {
         if (lock) await this.apply(job, lock);
-        else await this.db.query('UPDATE jobs SET synced_at = now() WHERE id = $1', [job.id]);
+        else if (job.status === 'waiting') await this.db.query('UPDATE jobs SET synced_at = now() WHERE id = $1', [job.id]);
+        // It was there before. `synced_at` stays old, so nobody is told this is current.
+        else this.log.error(`job ${job.id} is ${job.status} but its lock can't be read`);
       } catch (err) {
         // One bad job must not stop the others.
         this.log.error(`job ${job.id} not synced: ${(err as Error).message}`);
@@ -130,15 +136,20 @@ export class Jobs implements OnModuleInit, OnModuleDestroy {
 
   private async apply(job: Job, lock: Lock) {
     // A client can call the contract without us, so whoever locked is screened before the job turns green.
-    if (job.status === 'waiting' && (await this.stellar.screen(lock.client)) === 'blocked') {
-      const [flagged] = await this.db.query(`UPDATE jobs SET problem = 'client_blocked', synced_at = now() WHERE id = $1 AND status = 'waiting' AND problem IS NULL RETURNING id`, [job.id]);
+    if (job.problem && lock.status !== 'settled') {
+      await this.db.query('UPDATE jobs SET synced_at = now() WHERE id = $1', [job.id]);
+      return;
+    }
+    if (job.status === 'waiting' && !job.problem && (await this.stellar.screen(lock.client)) === 'blocked') {
+      const [flagged] = await this.db.query(`UPDATE jobs SET problem = 'client_blocked', client = $2, deliver_by = to_timestamp($3), synced_at = now()
+         WHERE id = $1 AND status = 'waiting' AND problem IS NULL RETURNING id`, [job.id, lock.client, lock.deliver_by]);
       if (flagged) this.log.warn(`job ${job.id}: locked by a blocked client`);
       return;
     }
     await this.db.query(
       `UPDATE jobs SET status = $2, outcome = $3, client = $4, locked_at = to_timestamp($5), deliver_by = to_timestamp($6),
-         delivered_at = to_timestamp($7), disputed_at = to_timestamp($8), to_freelancer = $9, freelancer_due = $10, client_due = $11, synced_at = now()
-       WHERE id = $1 AND problem IS NULL AND ${RANK}status) <= ${RANK}$2)`,
+         delivered_at = to_timestamp($7), disputed_at = to_timestamp($8), to_freelancer = $9, freelancer_due = $10, client_due = $11, problem = NULL, synced_at = now()
+       WHERE id = $1 AND ${RANK}status) <= ${RANK}$2)`,
       [job.id, lock.status, lock.outcome ?? null, lock.client, lock.locked_at, lock.deliver_by, lock.delivered_at ?? null, lock.disputed_at ?? null,
         lock.status === 'settled' ? fromStroops(lock.to_freelancer) : null, fromStroops(lock.freelancer_due), fromStroops(lock.client_due)]);
   }
@@ -158,7 +169,13 @@ export class Jobs implements OnModuleInit, OnModuleDestroy {
     return (await read())!;
   }
 
-  present = <T extends { id: string }>(job: T) => ({ ...job, job_url: `${this.config.APP_URL}/job/${job.id}` });
+  present = <T extends Job>(job: T) => ({
+    ...job,
+    // The one question this product answers, decided in one place.
+    safe_to_start: job.status === 'locked' && !job.problem && job.deliver_by !== null && Date.parse(job.deliver_by) > Date.now()
+      && job.synced_at !== null && Date.now() - Date.parse(job.synced_at) < STALE_MS,
+    job_url: `${this.config.APP_URL}/job/${job.id}`,
+  });
 
   async create(me: Merchant, body: z.infer<typeof Create>) {
     if (!me.stellar_address) throw new ApiError(409, 'PAYOUT_ADDRESS_REQUIRED', 'Add a payout address before creating jobs.');
@@ -194,7 +211,9 @@ export class Jobs implements OnModuleInit, OnModuleDestroy {
     if (!isAccountAddress(signer)) throw new ApiError(422, 'INVALID_ADDRESS', 'That is not a Stellar account address.');
     const job = await this.find(id);
     if (action === 'lock') return this.prepareLock(job, signer);
-    if (job.problem || job.status === 'waiting') throw new ApiError(409, 'ACTION_NOT_ALLOWED', 'Nothing is locked for this job yet.');
+    // Money locked by a blocked wallet can only go back where it came from.
+    const returning = job.problem !== null && (action === 'refund' || action === 'reclaim');
+    if (!returning && (job.problem || job.status === 'waiting')) throw new ApiError(409, 'ACTION_NOT_ALLOWED', job.problem ? 'This payment can only be returned.' : 'Nothing is locked for this job yet.');
     const party = SIGNER[action];
     if (party && signer !== job[party]) {
       throw new ApiError(403, 'WRONG_WALLET', party === 'client' ? 'Use the wallet that locked the payment.' : 'Use the wallet this job pays out to.');

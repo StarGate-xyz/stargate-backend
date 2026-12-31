@@ -1,4 +1,4 @@
-import { Address, Keypair, nativeToScVal, SorobanDataBuilder, StrKey, Transaction, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
+import { Address, Contract, Keypair, nativeToScVal, SorobanDataBuilder, StrKey, Transaction, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../src/errors';
 import { Jobs } from '../src/jobs';
@@ -75,7 +75,10 @@ describe('the green light', () => {
     const { job: j } = await job();
     expect(await view(j.id)).toMatchObject({ status: 'waiting', freelancer_name: 'Kiosk' });
     const lock = onLedger(j);
-    expect(await view(j.id)).toMatchObject({ status: 'locked', client: lock.client, problem: null });
+    expect(await view(j.id)).toMatchObject({ status: 'locked', client: lock.client, problem: null, safe_to_start: true });
+    // Still locked, but the client may take it back at any moment.
+    onLedger(j, { ...lock, deliver_by: now() - 1 });
+    expect(await view(j.id)).toMatchObject({ status: 'locked', safe_to_start: false });
   });
 
   it('looks for exactly the agreed terms', async () => {
@@ -91,8 +94,7 @@ describe('the green light', () => {
     const screen = vi.spyOn(h.stellar, 'screen').mockRejectedValue(new ApiError(503, 'COMPLIANCE_UNAVAILABLE', 'x'));
     expect(await view(j.id)).toMatchObject({ status: 'waiting', problem: null });
     screen.mockResolvedValue('blocked');
-    expect(await view(j.id)).toMatchObject({ status: 'waiting', problem: 'client_blocked' });
-    // It stays off, whatever happens to that lock later.
+    expect(await view(j.id)).toMatchObject({ status: 'waiting', problem: 'client_blocked', safe_to_start: false });
     screen.mockResolvedValue('allowed');
   });
 
@@ -100,6 +102,9 @@ describe('the green light', () => {
     const { job: j } = await job();
     onLedger(j);
     await view(j.id);
+    // The lock vanished, as after a testnet reset. That must not look like a fresh check.
+    ledger.delete(j.id);
+    expect(await view(j.id)).toMatchObject({ status: 'locked', synced_at: null, safe_to_start: false });
     read.mockRejectedValue(new Error('down'));
     expect(await view(j.id)).toMatchObject({ status: 'locked' });
   });
@@ -224,6 +229,12 @@ describe('preparing a step', () => {
     screen.mockResolvedValue('allowed');
     expect((await post(j.id, 'lock', newAddress())).body.error.code).toBe('JOB_NOT_WAITING');
     expect((await post(j.id, 'approve', client)).body.error.code).toBe('ACTION_NOT_ALLOWED');
+    // It can only go back.
+    expect((await post(j.id, 'refund', j.freelancer)).status).toBe(200);
+    expect((await post(j.id, 'reclaim', newAddress())).body.error.code).toBe('WRONG_WALLET');
+    expect((await post(j.id, 'reclaim', client)).status).toBe(200);
+    onLedger(j, { client, status: 'settled', outcome: 'refunded' });
+    expect(await view(j.id)).toMatchObject({ status: 'settled', outcome: 'refunded', problem: null, safe_to_start: false });
   });
 });
 
@@ -278,6 +289,17 @@ describe('reading the contract', () => {
       expect(tx.source).toBe(signer);
     }));
 
+  it('tells a missing wallet from a server that is down', async () => {
+    const answer = async (status: number, body: object) => {
+      const server = createServer((req, res) => { let b = ''; req.on('data', (d) => (b += d)).on('end', () => { res.statusCode = status; res.setHeader('content-type', 'application/json').end(JSON.stringify({ jsonrpc: '2.0', id: JSON.parse(b).id, ...body })); }); });
+      await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
+      const c = new LockContract({ ...h.config, SOROBAN_RPC_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}` });
+      return c.prepare(LOCK, 'approve', terms, signer).finally(() => server.close());
+    };
+    await expect(answer(200, { result: { latestLedger: 2, entries: [] } })).rejects.toMatchObject({ code: 'PAYER_ACCOUNT_NOT_FOUND' });
+    await expect(answer(500, {})).rejects.toMatchObject({ code: 'LEDGER_UNAVAILABLE' });
+  });
+
   it('turns the contract’s refusals into plain words, and stops at a high fee', async () => {
     await preparing({ error: 'HostError: Error(Contract, #6)' }, (c) => expect(c.prepare(LOCK, 'lock', terms, signer)).rejects.toMatchObject({ code: 'ACTION_NOT_ALLOWED', message: 'Something is already locked for this job.' }));
     await preparing({ error: 'HostError: Error(WasmVm, InvalidAction)' }, (c) => expect(c.prepare(LOCK, 'lock', terms, signer)).rejects.toMatchObject({ code: 'ACTION_FAILED' }));
@@ -296,14 +318,29 @@ describe('reading the contract', () => {
     // The answer of `key(terms)` from the contract on testnet.
     expect(lockKey(terms).toString('hex')).toBe('6dab1413d7232872222acc5987e062ccb66460f5d1970df4a566802d5b2e02ff');
   });
+  const USDC = 'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA';
+  /** The contract's own entry, with the token it was deployed for. */
+  const instance = (token: string) => xdr.LedgerEntryData.contractData(new xdr.ContractDataEntry({
+    ext: xdr.ExtensionPoint.v0(), contract: new Contract(LOCK).address().toScAddress(), key: xdr.ScVal.scvLedgerKeyContractInstance(), durability: xdr.ContractDataDurability.persistent,
+    val: xdr.ScVal.scvContractInstance(new xdr.ScContractInstance({
+      executable: xdr.ContractExecutable.contractExecutableWasm(Buffer.alloc(32)),
+      storage: [new xdr.ScMapEntry({ key: xdr.ScVal.scvVec([xdr.ScVal.scvSymbol('Token')]), val: new Address(token).toScVal() })],
+    })),
+  })).toXDR('base64');
+
   it('asks for all ids in one request, and matches answers to ids', async () => {
     const missing = { ...terms, amount: 1n, id: '22222222-2222-4222-8222-222222222222' };
     let calls = 0;
+    let token = USDC;
+    let behind = false;
     const server = createServer((req, res) => {
       let body = '';
       req.on('data', (d) => (body += d)).on('end', () => {
+        const { id, method, params } = JSON.parse(body);
+        const reply = (result: object) => res.setHeader('content-type', 'application/json').end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+        if (method === 'getHealth') return behind ? res.setHeader('content-type', 'application/json').end(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32603, message: 'latency too high' } })) : reply({ status: 'healthy' });
+        if (params.keys[0] === new Contract(LOCK).getFootprint().toXDR('base64')) return reply({ latestLedger: 2, entries: [{ key: params.keys[0], xdr: instance(token), lastModifiedLedgerSeq: 1 }] });
         calls++;
-        const { id, params } = JSON.parse(body);
         const keys = (params.keys as string[]).map((k) => xdr.LedgerKey.fromXDR(k, 'base64'));
         const entries = keys.flatMap((key, i) => {
           if (key.type !== 'contractData') throw new Error('wrong key');
@@ -312,7 +349,7 @@ describe('reading the contract', () => {
           const val = xdr.LedgerEntryData.contractData(new xdr.ContractDataEntry({ ext: xdr.ExtensionPoint.v0(), contract, key: name, durability, val: stored() }));
           return [{ key: params.keys[i], xdr: val.toXDR('base64'), lastModifiedLedgerSeq: 1 }];
         });
-        res.setHeader('content-type', 'application/json').end(JSON.stringify({ jsonrpc: '2.0', id, result: { latestLedger: 2, entries } }));
+        reply({ latestLedger: 2, entries });
       });
     });
     await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
@@ -322,6 +359,13 @@ describe('reading the contract', () => {
       expect([...found.keys()]).toEqual([terms.id]);
       expect(found.get(terms.id)).toMatchObject({ client, status: 'delivered' });
       expect(calls).toBe(1);
+      // A server that fell behind the network, or a contract holding some other token, proves nothing.
+      behind = true;
+      await expect(real.read([{ terms, contract_id: LOCK }])).rejects.toThrow();
+      behind = false;
+      token = LOCK;
+      const config = { ...h.config, SOROBAN_RPC_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+      await expect(new LockContract(config).read([{ terms, contract_id: LOCK }])).rejects.toThrow('does not hold the configured USDC');
     } finally { server.close(); }
   });
 });

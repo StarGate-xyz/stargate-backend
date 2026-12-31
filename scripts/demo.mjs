@@ -68,7 +68,12 @@ try {
   const fresh = !existsSync(join(HOME, 'db', 'PG_VERSION'));
   if (fresh) await database.initialise();
   await database.start();
-  if (fresh) await database.createDatabase('stargate');
+  // Checked every time: an earlier run may have stopped halfway.
+  const admin = database.getPgClient();
+  await admin.connect();
+  const { rowCount } = await admin.query("SELECT 1 FROM pg_database WHERE datname = 'stargate'");
+  await admin.end();
+  if (!rowCount) await database.createDatabase('stargate');
 
   let web = process.env.WEB_DIR ?? resolve(ROOT, '../stargate-frontend');
   if (!existsSync(join(web, 'package.json'))) {

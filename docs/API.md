@@ -67,10 +67,11 @@ A job's price is locked in the [lock contract](https://github.com/StarGate-xyz/s
 | Method and path | Result |
 | --- | --- |
 | `POST /jobs` | `{title, amount_usdc, deliver_in_days? (1–60, default 14)}` → `201 {job}`. Pays the merchant's payout address at the time of creation. `409 PAYOUT_ADDRESS_REQUIRED`, `422 AMOUNT_TOO_LARGE` |
+| | Creating a job moves no money, so `Idempotency-Key` is not supported here: a repeated request makes a second, separate job |
 | `GET /jobs?cursor=&limit=` | `{jobs, next_cursor}`, newest first |
 | `GET /jobs/:id` | `{job}` |
 
-`job.status` is `waiting`, `locked`, `delivered`, `disputed` or `settled`. **Only start work on `locked`.** `job.outcome` says how a settled job ended: `approved`, `silence`, `refunded`, `not_delivered`, `refereed` or `referee_silent`. `job.problem` is `client_blocked` when a blocked wallet locked the money; the job then stays `waiting`. `job.synced_at` is when the ledger was last read.
+`job.status` is `waiting`, `locked`, `delivered`, `disputed` or `settled`. **Only start work while `job.safe_to_start` is true**: the agreed money is locked, there is still time to deliver, and the ledger was read in the last two minutes. `job.outcome` says how a settled job ended: `approved`, `silence`, `refunded`, `not_delivered`, `refereed` or `referee_silent`. `job.problem` is `client_blocked` when a blocked wallet locked the money; the job then stays `waiting`, and only `refund` and `reclaim` work. `job.synced_at` is when the ledger was last read.
 
 ### Job link (public, no auth)
 

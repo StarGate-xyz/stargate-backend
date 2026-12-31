@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import { Address, BASE_FEE, Contract, Keypair, nativeToScVal, rpc, scValToNative, SorobanDataBuilder, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
+import { Account, Address, Asset, Contract, Keypair, nativeToScVal, rpc, scValToNative, SorobanDataBuilder, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
 import { Config, CONFIG } from './config';
 import { ApiError } from './errors';
 import { twice, withTimeout } from './stellar';
@@ -8,6 +8,8 @@ import { twice, withTimeout } from './stellar';
 const SIGNING_WINDOW_SECS = 300;
 /** The most a signer can be charged for one step: 1 XLM. It is usually a small fraction of that. */
 const MAX_FEE_STROOPS = 10_000_000n;
+/** What we bid to get into a ledger. The lowest bid can be left out for minutes when the network is busy. */
+const INCLUSION_FEE_STROOPS = '10000';
 /** Pays for the margin below: 0.01 XLM. */
 const MARGIN_FEE_STROOPS = 100_000n;
 /** RPC servers accept up to 200 keys in one read. */
@@ -76,9 +78,24 @@ export const lockKey = (t: Terms): Buffer => createHash('sha256').update(termsVa
 export class LockContract {
   private readonly log = new Logger('LockContract');
   private readonly rpc: rpc.Server;
+  /** Contracts seen to hold our USDC. That is fixed when a contract is deployed. */
+  private readonly holdsUsdc = new Set<string>();
 
   constructor(@Inject(CONFIG) private readonly config: Config) {
     this.rpc = new rpc.Server(config.SOROBAN_RPC_URL, { allowHttp: config.NODE_ENV !== 'production' });
+  }
+
+  /** The token isn't part of a job's terms, so a contract that holds another one must never turn a light green. */
+  private async requireUsdc(contractIds: Iterable<string>) {
+    for (const id of new Set(contractIds)) {
+      if (this.holdsUsdc.has(id)) continue;
+      const { entries: [found] } = await twice(() => withTimeout(this.rpc.getLedgerEntries(new Contract(id).getFootprint()), 8_000));
+      if (found?.val.type !== 'contractData' || found.val.contractData.val.type !== 'scvContractInstance') throw new Error(`no contract at ${id}`);
+      const token = found.val.contractData.val.instance.storage?.find((e) => String(scValToNative(e.key)) === 'Token');
+      const usdc = new Asset('USDC', this.config.USDC_ISSUER).contractId(this.config.networkPassphrase);
+      if (!token || scValToNative(token.val) !== usdc) throw new Error(`${id} does not hold the configured USDC`);
+      this.holdsUsdc.add(id);
+    }
   }
 
   /** Reads many locks in one request. Jobs with nothing locked are absent from the result. */
@@ -93,12 +110,27 @@ export class LockContract {
     }));
     const found = new Map<string, Lock>();
     if (!keys.size) return found;
-    const { entries } = await twice(() => withTimeout(this.rpc.getLedgerEntries(...[...keys.values()].map((k) => k.key)), 8_000));
+    const [{ entries }] = await Promise.all([
+      twice(() => withTimeout(this.rpc.getLedgerEntries(...[...keys.values()].map((k) => k.key)), 8_000)),
+      // Fails when the server has fallen behind the network: an old answer must not pass for a new one.
+      twice(() => withTimeout(this.rpc.getHealth(), 8_000)),
+      this.requireUsdc(jobs.map((j) => j.contract_id)),
+    ]);
     for (const e of entries) {
       const id = keys.get(e.key.toXDR('base64'))?.id;
-      if (id && e.val.type === 'contractData') found.set(id, decodeLock(e.val.contractData.val));
+      if (!id || e.val.type !== 'contractData') continue;
+      // One lock we can't read must not hide the others.
+      try { found.set(id, decodeLock(e.val.contractData.val)); } catch (err) { this.log.error(`lock of job ${id}: ${(err as Error).message}`); }
     }
     return found;
+  }
+
+  /** The SDK's own `getAccount` reports every failure as "not found", even when the server is down. */
+  private async account(address: string): Promise<Account> {
+    const key = xdr.LedgerKey.account(new xdr.LedgerKeyAccount({ accountId: Keypair.fromPublicKey(address).xdrAccountId() }));
+    const { entries: [found] } = await twice(() => withTimeout(this.rpc.getLedgerEntries(key), 6_000));
+    if (found?.val.type !== 'account') throw new ApiError(422, 'PAYER_ACCOUNT_NOT_FOUND', 'This wallet has not been activated on the Stellar network yet.');
+    return new Account(address, String(found.val.account.seqNum));
   }
 
   /** Signs and sends a step that needs nobody's permission. The sync sees the result on the ledger. */
@@ -118,16 +150,15 @@ export class LockContract {
     const args = method === 'lock' ? [new Address(signer).toScVal(), termsValue(terms)] : [xdr.ScVal.scvBytes(lockKey(terms))];
     let tx, sim;
     try {
-      const source = await twice(() => withTimeout(this.rpc.getAccount(signer), 6_000));
-      tx = new TransactionBuilder(source, { fee: BASE_FEE, networkPassphrase: this.config.networkPassphrase })
+      const source = await this.account(signer);
+      tx = new TransactionBuilder(source, { fee: INCLUSION_FEE_STROOPS, networkPassphrase: this.config.networkPassphrase })
         .addOperation(new Contract(contractId).call(method, ...args))
         .setTimeout(SIGNING_WINDOW_SECS)
         .build();
       sim = await twice(() => withTimeout(this.rpc.simulateTransaction(tx!), 8_000));
     } catch (err) {
-      const message = (err as Error).message ?? '';
-      if (/account not found/i.test(message)) throw new ApiError(422, 'PAYER_ACCOUNT_NOT_FOUND', 'This wallet has not been activated on the Stellar network yet.');
-      this.log.error(`${method} could not be prepared: ${message}`);
+      if (err instanceof ApiError) throw err;
+      this.log.error(`${method} could not be prepared: ${(err as Error).message}`);
       throw new ApiError(503, 'LEDGER_UNAVAILABLE', 'The Stellar network could not be reached. Try again in a moment.');
     }
     if (rpc.Api.isSimulationError(sim)) {
