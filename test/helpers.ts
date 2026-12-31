@@ -13,7 +13,7 @@ import { Stellar } from '../src/stellar';
 
 const ADMIN = process.env.TEST_DATABASE_URL ?? 'postgres://postgres@localhost:54329/postgres';
 export const ISSUER = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
-export const LOCK = 'CASXZ65XF3ZW2PHOLSLUBRPYATYE54TMEXPU3XVKOQH5F6MHDZU47UIA';
+export const LOCK = 'CCO2IEA63JKH5RN6FUWK7VOEHJSEEEAVASA7DU2D66X2DYMMIAA3CG32';
 export const REFEREE = Keypair.random().publicKey();
 export const APP_URL = 'http://app.test';
 export const PASSWORD = 'correct horse battery';

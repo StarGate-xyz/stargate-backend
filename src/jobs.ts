@@ -1,11 +1,12 @@
 import { Body, Controller, Get, HttpCode, Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit, Param, Post, Query } from '@nestjs/common';
+import { Keypair } from '@stellar/stellar-sdk';
 import { Throttle } from '@nestjs/throttler';
 import { z } from 'zod';
 import { Auth, Me, Merchant } from './auth';
 import { Config, CONFIG } from './config';
 import { Db } from './db';
 import { ApiError, notFound, Zod } from './errors';
-import { Lock, LockContract, MAX_READ } from './lock';
+import { Lock, LockContract, MAX_READ, Terms } from './lock';
 import { Id } from './merchants';
 import { fromStroops, isAccountAddress, Stellar, toStroops } from './stellar';
 
@@ -14,8 +15,9 @@ const REVIEW_SECS = 7 * DAY;
 const SYNC_MS = 10_000;
 /** A page view re-reads the ledger, but not more often than this for one job. */
 const FRESH_MS = 3_000;
-/** The signing window (5 minutes) and slow signers: how far the locked deadline may be from the agreed one. */
-const DEADLINE_SLACK_SECS = 600;
+
+/** A wallet that couldn't receive a share probably still can't a minute later. */
+const RETRY_MS = { claim: 60_000, split: 60_000, withdraw: 3_600_000 };
 
 const AMOUNT = /^\d{1,11}(\.\d{1,7})?$/;
 const Create = z.object({
@@ -43,18 +45,17 @@ const COLS = `id, title, amount_usdc, freelancer, referee, contract_id, deliver_
   disputed_at, disputed_at + interval '30 days' AS referee_ends, to_freelancer, freelancer_due, client_due, synced_at, created_at`;
 const RANK = `array_position(ARRAY['waiting','locked','delivered','disputed','settled'], `;
 
-/** Is what sits on the ledger exactly what both sides agreed? */
-export function matchesTerms(job: Pick<Job, 'amount_usdc' | 'freelancer' | 'referee' | 'deliver_days' | 'review_secs'>, lock: Lock): boolean {
-  return lock.amount === toStroops(job.amount_usdc) && lock.freelancer === job.freelancer && lock.referee === job.referee
-    && lock.review_secs === job.review_secs
-    && Math.abs(lock.deliver_by - lock.locked_at - job.deliver_days * DAY) <= DEADLINE_SLACK_SECS;
-}
+const termsOf = (j: Pick<Job, 'id' | 'freelancer' | 'referee' | 'amount_usdc' | 'deliver_days' | 'review_secs'>): Terms => ({
+  id: j.id, freelancer: j.freelancer, referee: j.referee, amount: toStroops(j.amount_usdc), deliverySecs: j.deliver_days * DAY, reviewSecs: j.review_secs,
+});
 
 @Injectable()
 export class Jobs implements OnModuleInit, OnModuleDestroy {
   private readonly log = new Logger('Jobs');
   private timer?: NodeJS.Timeout;
   private stopped = false;
+  /** When we last tried to pay out a job, so one that keeps failing doesn't hold up the rest. */
+  private readonly tried = new Map<string, number>();
 
   constructor(
     @Inject(Db) private readonly db: Db, @Inject(CONFIG) private readonly config: Config,
@@ -73,7 +74,7 @@ export class Jobs implements OnModuleInit, OnModuleDestroy {
   private schedule() {
     if (this.stopped) return;
     this.timer = setTimeout(() => {
-      this.syncOpen().catch((err: Error) => this.log.error(`sync failed: ${err.message}`)).finally(() => this.schedule());
+      this.syncOpen().then(() => this.payOutSilent()).catch((err: Error) => this.log.error(`sync failed: ${err.message}`)).finally(() => this.schedule());
     }, SYNC_MS);
   }
 
@@ -87,10 +88,34 @@ export class Jobs implements OnModuleInit, OnModuleDestroy {
     await this.sync(jobs);
   }
 
+  /**
+   * Silence pays: finishes jobs whose review, or whose referee's time, ran out. One step per
+   * round, because each uses the keeper account's next sequence number.
+   */
+  async payOutSilent(now = Date.now()) {
+    if (!this.config.KEEPER_SECRET) return;
+    const due = await this.db.query<Job & { step: 'claim' | 'split' | 'withdraw' }>(
+      `SELECT ${COLS}, CASE status WHEN 'delivered' THEN 'claim' WHEN 'disputed' THEN 'split' ELSE 'withdraw' END AS step FROM jobs
+       WHERE (status = 'delivered' AND delivered_at + make_interval(secs => review_secs) < to_timestamp($1))
+          OR (status = 'disputed' AND disputed_at + interval '30 days' < to_timestamp($1))
+          OR freelancer_due > 0 OR client_due > 0
+       ORDER BY status = 'settled', delivered_at LIMIT 500`, [now / 1000]);
+    for (const [key, at] of this.tried) if (at < now - RETRY_MS.withdraw) this.tried.delete(key);
+    const next = due.find((d) => now - (this.tried.get(`${d.id} ${d.step}`) ?? -Infinity) >= RETRY_MS[d.step]);
+    if (!next) return;
+    this.tried.set(`${next.id} ${next.step}`, now);
+    try {
+      await this.lock.trigger(next.contract_id, next.step, termsOf(next), Keypair.fromSecret(this.config.KEEPER_SECRET));
+      this.log.log(`${next.step} sent for job ${next.id}`);
+    } catch (err) {
+      this.log.warn(`${next.step} for job ${next.id} failed, will retry: ${(err as Error).message}`);
+    }
+  }
+
   /** Copies the ledger's state into our rows. The only code that moves a job forward. */
   async sync(jobs: Job[]) {
     if (!jobs.length) return;
-    const locks = await this.lock.read(jobs);
+    const locks = await this.lock.read(jobs.map((j) => ({ contract_id: j.contract_id, terms: termsOf(j) })));
     for (const job of jobs) {
       const lock = locks.get(job.id);
       try {
@@ -104,13 +129,10 @@ export class Jobs implements OnModuleInit, OnModuleDestroy {
   }
 
   private async apply(job: Job, lock: Lock) {
-    let problem: string | null = null;
-    if (!matchesTerms(job, lock)) problem = 'terms_mismatch';
     // A client can call the contract without us, so whoever locked is screened before the job turns green.
-    else if (job.status === 'waiting' && (await this.stellar.screen(lock.client)) === 'blocked') problem = 'client_blocked';
-    if (problem) {
-      const [flagged] = await this.db.query(`UPDATE jobs SET problem = $2, synced_at = now() WHERE id = $1 AND status = 'waiting' AND problem IS NULL RETURNING id`, [job.id, problem]);
-      if (flagged) this.log.warn(`job ${job.id}: ${problem}`);
+    if (job.status === 'waiting' && (await this.stellar.screen(lock.client)) === 'blocked') {
+      const [flagged] = await this.db.query(`UPDATE jobs SET problem = 'client_blocked', synced_at = now() WHERE id = $1 AND status = 'waiting' AND problem IS NULL RETURNING id`, [job.id]);
+      if (flagged) this.log.warn(`job ${job.id}: locked by a blocked client`);
       return;
     }
     await this.db.query(
@@ -177,7 +199,7 @@ export class Jobs implements OnModuleInit, OnModuleDestroy {
     if (party && signer !== job[party]) {
       throw new ApiError(403, 'WRONG_WALLET', party === 'client' ? 'Use the wallet that locked the payment.' : 'Use the wallet this job pays out to.');
     }
-    return { ...(await this.lock.prepare(job.contract_id, action, id, signer)), network_passphrase: this.config.networkPassphrase };
+    return { ...(await this.lock.prepare(job.contract_id, action, termsOf(job), signer)), network_passphrase: this.config.networkPassphrase };
   }
 
   private async prepareLock(job: Job, client: string) {
@@ -195,9 +217,7 @@ export class Jobs implements OnModuleInit, OnModuleDestroy {
     }
     // Before the transaction is handed out, so the sync is already watching when it lands.
     await this.db.query('UPDATE jobs SET prepared_at = now() WHERE id = $1', [job.id]);
-    const deliverBy = Math.floor(Date.now() / 1000) + job.deliver_days * DAY;
-    const args = this.lock.lockArgs(job.id, { client, freelancer: job.freelancer, referee: job.referee, amount, deliverBy, reviewSecs: job.review_secs });
-    return { ...(await this.lock.prepare(job.contract_id, 'lock', job.id, client, args)), network_passphrase: this.config.networkPassphrase };
+    return { ...(await this.lock.prepare(job.contract_id, 'lock', termsOf(job), client)), network_passphrase: this.config.networkPassphrase };
   }
 }
 

@@ -22,6 +22,11 @@ const schema = z.object({
   LOCK_REFEREE: z.string().refine((v) => StrKey.isValidEd25519PublicKey(v), 'must be a G… address'),
   /** The contract's own cap, so people hear about it before a wallet opens. */
   LOCK_MAX_USDC: z.string().regex(/^\d{1,11}(\.\d{1,7})?$/).default('1000'),
+  /**
+   * Pays the network fee for steps anyone may trigger: paying out after a silent review, or
+   * after a silent referee. It can't decide where money goes. Without it, people click instead.
+   */
+  KEEPER_SECRET: z.string().refine((v) => StrKey.isValidEd25519SecretSeed(v), 'must be an S… secret').optional(),
   /** 32 bytes, hex. Encrypts webhook secrets at rest. */
   ENCRYPTION_KEY: z.string().regex(/^[0-9a-f]{64}$/i, 'must be 64 hex characters'),
   /** Proxies in front of the API whose X-Forwarded-For entries can be believed. */

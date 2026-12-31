@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import { Address, BASE_FEE, Contract, nativeToScVal, rpc, scValToNative, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
+import { Address, BASE_FEE, Contract, Keypair, nativeToScVal, rpc, scValToNative, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
 import { Config, CONFIG } from './config';
 import { ApiError } from './errors';
 import { twice, withTimeout } from './stellar';
@@ -11,10 +12,9 @@ const MAX_FEE_STROOPS = 10_000_000n;
 export const MAX_READ = 200;
 
 export type LockStatus = 'locked' | 'delivered' | 'disputed' | 'settled';
-/** What the contract holds for one id. Amounts in stroops, times in unix seconds. */
+/** What the contract holds under one key. The terms aren't read back: the key is their hash. Amounts in stroops, times in unix seconds. */
 export interface Lock {
-  client: string; freelancer: string; referee: string; amount: bigint;
-  locked_at: number; deliver_by: number; review_secs: number;
+  client: string; locked_at: number; deliver_by: number;
   status: LockStatus; delivered_at?: number; disputed_at?: number;
   outcome?: string; to_freelancer: bigint; freelancer_due: bigint; client_due: bigint;
 }
@@ -34,7 +34,6 @@ const OUTCOMES: Record<string, string | undefined> = {
   Open: undefined, Approved: 'approved', Silence: 'silence', Refunded: 'refunded', NotDelivered: 'not_delivered', Refereed: 'refereed', RefereeSilent: 'referee_silent',
 };
 
-const idBytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
 const optional = (v: unknown) => (v === null || v === undefined ? undefined : Number(v));
 
 /** Reads one stored lock. Throws on anything unexpected, so a contract we don't understand is never shown as money. */
@@ -45,14 +44,31 @@ export function decodeLock(value: xdr.ScVal): Lock {
   const outcome = tag(raw.outcome);
   if (!['locked', 'delivered', 'disputed', 'settled'].includes(status) || !Object.hasOwn(OUTCOMES, outcome)) throw new Error(`unexpected lock state: ${status}, ${outcome}`);
   return {
-    client: String(raw.client), freelancer: String(raw.freelancer), referee: String(raw.referee), amount: BigInt(raw.amount as bigint),
-    locked_at: Number(raw.locked_at), deliver_by: Number(raw.deliver_by), review_secs: Number(raw.review_secs),
+    client: String(raw.client), locked_at: Number(raw.locked_at), deliver_by: Number(raw.deliver_by),
     status: status as LockStatus, delivered_at: optional(raw.delivered_at), disputed_at: optional(raw.disputed_at),
     outcome: OUTCOMES[outcome], to_freelancer: BigInt(raw.to_freelancer as bigint), freelancer_due: BigInt(raw.freelancer_due as bigint), client_due: BigInt(raw.client_due as bigint),
   };
 }
 
-export interface LockTerms { client: string; freelancer: string; referee: string; amount: bigint; deliverBy: number; reviewSecs: number }
+/** What both sides agreed. `id` is the job's. */
+export interface Terms { id: string; freelancer: string; referee: string; amount: bigint; deliverySecs: number; reviewSecs: number }
+
+function termsValue(t: Terms): xdr.ScVal {
+  const u64 = (n: number) => nativeToScVal(BigInt(n), { type: 'u64' });
+  // The contract stores struct fields sorted by name, and the key is a hash of exactly these bytes.
+  const fields: [string, xdr.ScVal][] = [
+    ['amount', nativeToScVal(t.amount, { type: 'i128' })],
+    ['delivery_secs', u64(t.deliverySecs)],
+    ['freelancer', new Address(t.freelancer).toScVal()],
+    ['id', xdr.ScVal.scvBytes(Buffer.from(t.id.replaceAll('-', ''), 'hex'))],
+    ['referee', new Address(t.referee).toScVal()],
+    ['review_secs', u64(t.reviewSecs)],
+  ];
+  return xdr.ScVal.scvMap(fields.map(([k, val]) => new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol(k), val })));
+}
+
+/** Where the contract keeps a lock with these terms. A lock found here has these terms and no others. */
+export const lockKey = (t: Terms): Buffer => createHash('sha256').update(termsValue(t).toXDR()).digest();
 
 @Injectable()
 export class LockContract {
@@ -63,15 +79,15 @@ export class LockContract {
     this.rpc = new rpc.Server(config.SOROBAN_RPC_URL, { allowHttp: config.NODE_ENV !== 'production' });
   }
 
-  /** Reads many locks in one request. Ids with nothing locked are absent from the result. */
-  async read(jobs: { id: string; contract_id: string }[]): Promise<Map<string, Lock>> {
+  /** Reads many locks in one request. Jobs with nothing locked are absent from the result. */
+  async read(jobs: { contract_id: string; terms: Terms }[]): Promise<Map<string, Lock>> {
     const keys = new Map(jobs.slice(0, MAX_READ).map((j) => {
       const key = xdr.LedgerKey.contractData(new xdr.LedgerKeyContractData({
         contract: new Contract(j.contract_id).address().toScAddress(),
-        key: xdr.ScVal.scvVec([xdr.ScVal.scvSymbol('Lock'), xdr.ScVal.scvBytes(idBytes(j.id))]),
+        key: xdr.ScVal.scvVec([xdr.ScVal.scvSymbol('Lock'), xdr.ScVal.scvBytes(lockKey(j.terms))]),
         durability: xdr.ContractDataDurability.persistent,
       }));
-      return [key.toXDR('base64'), { id: j.id, key }];
+      return [key.toXDR('base64'), { id: j.terms.id, key }];
     }));
     const found = new Map<string, Lock>();
     if (!keys.size) return found;
@@ -83,17 +99,21 @@ export class LockContract {
     return found;
   }
 
-  lockArgs(id: string, t: LockTerms): xdr.ScVal[] {
-    const who = (a: string) => new Address(a).toScVal();
-    const u64 = (n: number) => nativeToScVal(BigInt(n), { type: 'u64' });
-    return [xdr.ScVal.scvBytes(idBytes(id)), who(t.client), who(t.freelancer), who(t.referee), nativeToScVal(t.amount, { type: 'i128' }), u64(t.deliverBy), u64(t.reviewSecs)];
+  /** Signs and sends a step that needs nobody's permission. The sync sees the result on the ledger. */
+  async trigger(contractId: string, method: 'claim' | 'split' | 'withdraw', terms: Terms, keeper: Keypair): Promise<void> {
+    const { xdr: ready } = await this.prepare(contractId, method, terms, keeper.publicKey());
+    const tx = TransactionBuilder.fromXDR(ready, this.config.networkPassphrase);
+    tx.sign(keeper);
+    const sent = await withTimeout(this.rpc.sendTransaction(tx), 8_000);
+    if (sent.status !== 'PENDING' && sent.status !== 'DUPLICATE') throw new Error(`${method} not accepted: ${sent.status}`);
   }
 
   /**
    * One unsigned contract call, checked by simulating it first. The signer is also the
    * transaction source, so signing the transaction is the only approval it needs.
    */
-  async prepare(contractId: string, method: string, id: string, signer: string, args: xdr.ScVal[] = [xdr.ScVal.scvBytes(idBytes(id))]): Promise<{ xdr: string }> {
+  async prepare(contractId: string, method: string, terms: Terms, signer: string): Promise<{ xdr: string }> {
+    const args = method === 'lock' ? [new Address(signer).toScVal(), termsValue(terms)] : [xdr.ScVal.scvBytes(lockKey(terms))];
     let tx, sim;
     try {
       const source = await twice(() => withTimeout(this.rpc.getAccount(signer), 6_000));

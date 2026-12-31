@@ -17,8 +17,8 @@ CREATE TABLE jobs (
   status         TEXT NOT NULL DEFAULT 'waiting'
                  CHECK (status IN ('waiting','locked','delivered','disputed','settled')),
   outcome        TEXT CHECK (outcome IN ('approved','silence','refunded','not_delivered','refereed','referee_silent')),
-  -- Something was locked under this job's id that isn't what was agreed. Never shown as locked.
-  problem        TEXT CHECK (problem IN ('terms_mismatch','client_blocked')),
+  -- The money is locked, but by someone we may not deal with. Never shown as locked.
+  problem        TEXT CHECK (problem IN ('client_blocked')),
   client         TEXT,
   locked_at      TIMESTAMPTZ,
   deliver_by     TIMESTAMPTZ,
