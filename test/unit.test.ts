@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config';
+import { LOCK } from './helpers';
 import { decrypt, encrypt, hashPassword, verifyPassword } from '../src/crypto';
 import { interpretStatus, Stellar, toStroops } from '../src/stellar';
 
@@ -39,7 +40,7 @@ describe('Stellar network failures', () => {
     const issuer = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
     const stellar = new Stellar(loadConfig({
       NODE_ENV: 'test', DATABASE_URL: 'x', APP_URL: url, HORIZON_URL: url, SOROBAN_RPC_URL: url, USDC_ISSUER: issuer,
-      COMPLIANCE_CONTRACT_ID: 'CDL7YB6VKSUX6IAIE2EXIBUIFZIVXEGWEBYZZ62IHPUHPNFAWFM4TOX2', ENCRYPTION_KEY: 'ab'.repeat(32),
+      COMPLIANCE_CONTRACT_ID: 'CDL7YB6VKSUX6IAIE2EXIBUIFZIVXEGWEBYZZ62IHPUHPNFAWFM4TOX2', LOCK_CONTRACT_ID: LOCK, LOCK_REFEREE: issuer, ENCRYPTION_KEY: 'ab'.repeat(32),
     }));
     await run(stellar, () => calls).finally(() => server.close());
   };

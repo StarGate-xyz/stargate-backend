@@ -13,6 +13,8 @@ import { Stellar } from '../src/stellar';
 
 const ADMIN = process.env.TEST_DATABASE_URL ?? 'postgres://postgres@localhost:54329/postgres';
 export const ISSUER = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
+export const LOCK = 'CCO2IEA63JKH5RN6FUWK7VOEHJSEEEAVASA7DU2D66X2DYMMIAA3CG32';
+export const REFEREE = Keypair.random().publicKey();
 export const APP_URL = 'http://app.test';
 export const PASSWORD = 'correct horse battery';
 export const newAddress = () => Keypair.random().publicKey();
@@ -49,6 +51,7 @@ export class Harness {
     this.config = loadConfig({
       NODE_ENV: 'test', DATABASE_URL: url.toString(), APP_URL, HORIZON_URL: 'http://127.0.0.1:1', SOROBAN_RPC_URL: 'http://127.0.0.1:1',
       USDC_ISSUER: ISSUER, COMPLIANCE_CONTRACT_ID: 'CDL7YB6VKSUX6IAIE2EXIBUIFZIVXEGWEBYZZ62IHPUHPNFAWFM4TOX2',
+      LOCK_CONTRACT_ID: LOCK, LOCK_REFEREE: REFEREE,
       ENCRYPTION_KEY: 'ab'.repeat(32), TRUST_PROXY_HOPS: '1', ...env,
     });
     this.app = await createApp(this.config);

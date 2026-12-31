@@ -9,7 +9,7 @@ Any endpoint can also return:
 | Code | When |
 | --- | --- |
 | `401 UNAUTHENTICATED` | No session or API key, or it is no longer valid |
-| `403 SESSION_REQUIRED` | An API key was used outside the invoices endpoints |
+| `403 SESSION_REQUIRED` | An API key was used outside the invoices and jobs endpoints |
 | `403 ORIGIN_NOT_ALLOWED` | A browser request that didn't come from the web app |
 | `404 …_NOT_FOUND` | It doesn't exist, or belongs to another merchant |
 | `429 RATE_LIMITED` | Too many requests. Wait a minute |
@@ -21,7 +21,7 @@ Any endpoint can also return:
 ## Authentication
 
 - **Dashboard**: `sg_session` cookie (httpOnly, SameSite=Lax, Secure in production, 7 days), set by register, login and reset. The web app serves the API under its own origin (`/api/v1/*` is rewritten to this service), so the cookie is first-party. Mutating requests with a cookie must come from an allowed `Origin`.
-- **Servers**: `Authorization: Bearer sk_test_…`. API keys work on the **invoices** endpoints only.
+- **Servers**: `Authorization: Bearer sk_test_…`. API keys work on the **invoices** and **jobs** endpoints only.
 
 | Method and path | Auth | Body → result |
 | --- | --- | --- |
@@ -59,6 +59,26 @@ Any endpoint can also return:
 | `GET /checkout/:id/events` | Server-sent events. `event: status`, data `{"status":"paid"}`, sent on connect and on each change. A comment line every 15 s. The stream closes after a final status, or after 15 minutes (`EventSource` reconnects by itself). At most 20 per IP |
 
 The payer signs in their own wallet and the browser submits straight to Horizon. No endpoint can mark an invoice paid.
+
+## Jobs (cookie or API key)
+
+A job's price is locked in the [lock contract](https://github.com/StarGate-xyz/stargate-contracts#payment-lock) before work starts. The contract is the record; these endpoints read it.
+
+| Method and path | Result |
+| --- | --- |
+| `POST /jobs` | `{title, amount_usdc, deliver_in_days? (1–60, default 14)}` → `201 {job}`. Pays the merchant's payout address at the time of creation. `409 PAYOUT_ADDRESS_REQUIRED`, `422 AMOUNT_TOO_LARGE` |
+| | Creating a job moves no money, so `Idempotency-Key` is not supported here: a repeated request makes a second, separate job |
+| `GET /jobs?cursor=&limit=` | `{jobs, next_cursor}`, newest first |
+| `GET /jobs/:id` | `{job}` |
+
+`job.status` is `waiting`, `locked`, `delivered`, `disputed` or `settled`. **Only start work while `job.safe_to_start` is true**: the agreed money is locked, there is still time to deliver, and the ledger was read in the last two minutes. `job.outcome` says how a settled job ended: `approved`, `silence`, `refunded`, `not_delivered`, `refereed` or `referee_silent`. `job.problem` is `client_blocked` when a blocked wallet locked the money; the job then stays `waiting`, and only `refund` and `reclaim` work. `job.synced_at` is when the ledger was last read.
+
+### Job link (public, no auth)
+
+| Method and path | Result |
+| --- | --- |
+| `GET /job/:id` | `{job, network}`. `job` also has `freelancer_name` |
+| `POST /job/:id/prepare` | `{action, signer: "G…"}` → `{xdr, network_passphrase}`: an **unsigned** transaction. Actions: `lock`, `approve`, `dispute`, `reclaim` (client), `deliver`, `refund` (freelancer), `claim`, `split`, `withdraw` (anyone, once allowed). `403 WRONG_WALLET`, `403 PAYER_BLOCKED`, `409 JOB_NOT_WAITING`, `409 ACTION_NOT_ALLOWED`, `409 FREELANCER_CANNOT_RECEIVE`, `422 PAYER_NO_USDC_TRUSTLINE`, `422 PAYER_INSUFFICIENT_USDC`, `503 LEDGER_UNAVAILABLE`, `503 FEE_TOO_HIGH` |
 
 ## API keys (cookie)
 

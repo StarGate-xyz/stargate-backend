@@ -16,6 +16,8 @@ export function toStroops(v: string): bigint {
   return BigInt(m[1]!) * 10_000_000n + BigInt((m[2] ?? '').padEnd(7, '0'));
 }
 
+export const fromStroops = (v: bigint): string => `${v / 10_000_000n}.${(v % 10_000_000n).toString().padStart(7, '0')}`;
+
 export const isAccountAddress = (v: string): boolean => StrKey.isValidEd25519PublicKey(v);
 
 export const muxedAddress = (base: string, id: string): string => new MuxedAccount(new Account(base, '0'), id).accountId();
@@ -109,7 +111,7 @@ const isNotFound = (err: unknown) =>
   err instanceof NotFoundError || (err as { response?: { status?: number } })?.response?.status === 404;
 
 /** Reads only: one retry, so a single dropped request doesn't stop a payer. */
-async function twice<T>(read: () => Promise<T>): Promise<T> {
+export async function twice<T>(read: () => Promise<T>): Promise<T> {
   try {
     return await read();
   } catch (err) {
@@ -118,7 +120,7 @@ async function twice<T>(read: () => Promise<T>): Promise<T> {
   }
 }
 
-function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+export function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   let timer: NodeJS.Timeout;
   const late = new Promise<never>((_, fail) => { timer = setTimeout(() => fail(new Error(`timed out after ${ms} ms`)), ms); });
   return Promise.race([p, late]).finally(() => clearTimeout(timer));
