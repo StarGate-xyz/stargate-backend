@@ -11,7 +11,9 @@ import { Config, CONFIG } from './config';
 import { Db } from './db';
 import { ApiError, ErrorFilter } from './errors';
 import { Invoices, InvoicesController } from './invoices';
+import { JobLinkController, Jobs, JobsController } from './jobs';
 import { throttlers } from './limits';
+import { LockContract } from './lock';
 import { ApiKeysController, MerchantsController } from './merchants';
 import { Stellar } from './stellar';
 import { WebhooksController, WebhookWorker } from './webhooks';
@@ -39,12 +41,13 @@ export async function createApp(config: Config): Promise<NestExpressApplication>
     imports: [ThrottlerModule.forRoot(throttlers)],
     controllers: [
       HealthController, AuthController, MerchantsController, ApiKeysController, InvoicesController, CheckoutController, WebhooksController,
+      JobsController, JobLinkController,
     ],
     providers: [
       { provide: CONFIG, useValue: config },
       { provide: Db, useFactory: () => new Db(config.DATABASE_URL) },
       { provide: APP_GUARD, useClass: ThrottlerGuard },
-      AuthGuard, Stellar, Invoices, StatusFeed, WebhookWorker,
+      AuthGuard, Stellar, Invoices, StatusFeed, WebhookWorker, LockContract, Jobs,
     ],
   })
   class AppModule {}
