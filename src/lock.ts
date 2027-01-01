@@ -26,9 +26,9 @@ export interface Lock {
 /** Contract errors a person can cause by being early, late or second. See `LockError`. */
 const REFUSALS: Record<number, string> = {
   2: 'This amount is more than one payment can lock.',
-  6: 'Something is already locked for this job.',
-  7: 'Nothing is locked for this job yet.',
-  8: 'The job has moved on, so this can’t be done any more.',
+  6: 'Something is already locked for this course.',
+  7: 'Nothing is locked for this course yet.',
+  8: 'The course has moved on, so this can’t be done any more.',
   9: 'The time for this has passed.',
   10: 'It’s too early for this.',
   12: 'There is nothing left to pay out, or the wallet still can’t receive USDC.',

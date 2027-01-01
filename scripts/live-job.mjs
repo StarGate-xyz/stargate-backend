@@ -1,6 +1,6 @@
 // Runs a whole job against a live Stargate deployment on Stellar testnet, with real
 // testnet USDC: create the job, lock the price, see the light turn green, deliver,
-// approve, and check what the freelancer's own wallet holds.
+// approve, and check what the tutor's own wallet holds.
 //
 //   BASE_URL=https://your-web-app node scripts/live-job.mjs
 //
@@ -71,14 +71,14 @@ await must('PUT', '/merchants/me/address', { stellar_address: freelancer.publicK
 const { job } = await must('POST', '/jobs', { title: 'Logo and brand guide', amount_usdc: '5', deliver_in_days: 14 });
 say(`job     ${job.job_url}`);
 check((await view(job.id)).status === 'waiting', 'the light is grey');
-check((await api('POST', `/job/${job.id}/prepare`, { action: 'lock', signer: freelancer.publicKey() })).body.error.code === 'WRONG_WALLET', 'the freelancer cannot lock their own job');
+check((await api('POST', `/job/${job.id}/prepare`, { action: 'lock', signer: freelancer.publicKey() })).body.error.code === 'WRONG_WALLET', 'the tutor cannot lock their own course');
 const locked = await take(job.id, 'lock', client, 'locked');
 check(locked.client === client.publicKey() && locked.problem === null, 'the light is green');
-check((await api('POST', `/job/${job.id}/prepare`, { action: 'reclaim', signer: client.publicKey() })).body.error.code === 'ACTION_NOT_ALLOWED', 'the client cannot take it back early');
+check((await api('POST', `/job/${job.id}/prepare`, { action: 'reclaim', signer: client.publicKey() })).body.error.code === 'ACTION_NOT_ALLOWED', 'the student cannot take it back early');
 await take(job.id, 'deliver', freelancer, 'delivered');
-check((await api('POST', `/job/${job.id}/prepare`, { action: 'approve', signer: freelancer.publicKey() })).body.error.code === 'WRONG_WALLET', 'the freelancer cannot approve their own work');
+check((await api('POST', `/job/${job.id}/prepare`, { action: 'approve', signer: freelancer.publicKey() })).body.error.code === 'WRONG_WALLET', 'the tutor cannot approve their own lessons');
 const paid = await take(job.id, 'approve', client, 'settled');
-check(paid.outcome === 'approved' && paid.to_freelancer === '5.0000000', 'the job says the freelancer was paid in full');
+check(paid.outcome === 'approved' && paid.to_freelancer === '5.0000000', 'the course says the tutor was paid in full');
 const held = (await horizon.loadAccount(freelancer.publicKey())).balances.find((b) => b.asset_code === 'USDC').balance;
-check(held === '5.0000000', `the freelancer's own wallet holds ${held} USDC`);
+check(held === '5.0000000', `the tutor's own wallet holds ${held} USDC`);
 say('PASS');
