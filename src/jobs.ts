@@ -174,13 +174,13 @@ export class Jobs implements OnModuleInit, OnModuleDestroy {
     // The one question this product answers, decided in one place.
     safe_to_start: job.status === 'locked' && !job.problem && job.deliver_by !== null && Date.parse(job.deliver_by) > Date.now()
       && job.synced_at !== null && Date.now() - Date.parse(job.synced_at) < STALE_MS,
-    job_url: `${this.config.APP_URL}/job/${job.id}`,
+    job_url: `${this.config.APP_URL}/course/${job.id}`,
   });
 
   async create(me: Merchant, body: z.infer<typeof Create>) {
-    if (!me.stellar_address) throw new ApiError(409, 'PAYOUT_ADDRESS_REQUIRED', 'Add a payout address before creating jobs.');
+    if (!me.stellar_address) throw new ApiError(409, 'PAYOUT_ADDRESS_REQUIRED', 'Add a payout address before creating courses.');
     if (toStroops(body.amount_usdc) > toStroops(this.config.LOCK_MAX_USDC)) {
-      throw new ApiError(422, 'AMOUNT_TOO_LARGE', `One job can lock at most ${this.config.LOCK_MAX_USDC} USDC for now.`);
+      throw new ApiError(422, 'AMOUNT_TOO_LARGE', `One course can lock at most ${this.config.LOCK_MAX_USDC} USDC for now.`);
     }
     return this.present((await this.db.one<Job>(
       `INSERT INTO jobs (merchant_id, title, amount_usdc, freelancer, referee, contract_id, deliver_days, review_secs)
@@ -213,18 +213,18 @@ export class Jobs implements OnModuleInit, OnModuleDestroy {
     if (action === 'lock') return this.prepareLock(job, signer);
     // Money locked by a blocked wallet can only go back where it came from.
     const returning = job.problem !== null && (action === 'refund' || action === 'reclaim');
-    if (!returning && (job.problem || job.status === 'waiting')) throw new ApiError(409, 'ACTION_NOT_ALLOWED', job.problem ? 'This payment can only be returned.' : 'Nothing is locked for this job yet.');
+    if (!returning && (job.problem || job.status === 'waiting')) throw new ApiError(409, 'ACTION_NOT_ALLOWED', job.problem ? 'This payment can only be returned.' : 'Nothing is locked for this course yet.');
     const party = SIGNER[action];
     if (party && signer !== job[party]) {
-      throw new ApiError(403, 'WRONG_WALLET', party === 'client' ? 'Use the wallet that locked the payment.' : 'Use the wallet this job pays out to.');
+      throw new ApiError(403, 'WRONG_WALLET', party === 'client' ? 'Use the wallet that locked the payment.' : 'Use the wallet this course pays out to.');
     }
     return { ...(await this.lock.prepare(job.contract_id, action, termsOf(job), signer)), network_passphrase: this.config.networkPassphrase };
   }
 
   private async prepareLock(job: Job, client: string) {
-    if (job.status !== 'waiting' || job.problem) throw new ApiError(409, 'JOB_NOT_WAITING', 'This job can no longer be locked.');
-    if (client === job.freelancer || client === job.referee) throw new ApiError(422, 'WRONG_WALLET', 'The client needs a different wallet from the freelancer and the referee.');
-    if ((await this.stellar.screen(client)) === 'blocked') throw new ApiError(403, 'PAYER_BLOCKED', 'This wallet cannot be used to pay for this job.');
+    if (job.status !== 'waiting' || job.problem) throw new ApiError(409, 'JOB_NOT_WAITING', 'This course can no longer be locked.');
+    if (client === job.freelancer || client === job.referee) throw new ApiError(422, 'WRONG_WALLET', 'The student needs a different wallet from the tutor and the referee.');
+    if ((await this.stellar.screen(client)) === 'blocked') throw new ApiError(403, 'PAYER_BLOCKED', 'This wallet cannot be used to pay for this course.');
     const [account, payee] = await Promise.all([this.stellar.loadAccount(client), this.stellar.loadAccount(job.freelancer)]);
     if (!account) throw new ApiError(422, 'PAYER_ACCOUNT_NOT_FOUND', 'This wallet has not been activated on the Stellar network yet.');
     const amount = toStroops(job.amount_usdc);
@@ -232,7 +232,7 @@ export class Jobs implements OnModuleInit, OnModuleDestroy {
     if (balance === undefined) throw new ApiError(422, 'PAYER_NO_USDC_TRUSTLINE', 'This wallet does not hold USDC.');
     if (balance < amount) throw new ApiError(422, 'PAYER_INSUFFICIENT_USDC', 'This wallet does not have enough USDC.');
     if (!payee || this.stellar.usdcBalance(payee) === undefined) {
-      throw new ApiError(409, 'FREELANCER_CANNOT_RECEIVE', 'The freelancer’s wallet can’t receive USDC right now. Ask them to fix it before you lock anything.');
+      throw new ApiError(409, 'FREELANCER_CANNOT_RECEIVE', 'The tutor’s wallet can’t receive USDC right now. Ask them to fix it before you lock anything.');
     }
     // Before the transaction is handed out, so the sync is already watching when it lands.
     await this.db.query('UPDATE jobs SET prepared_at = now() WHERE id = $1', [job.id]);

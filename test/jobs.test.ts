@@ -46,7 +46,7 @@ describe('creating a job', () => {
   it('fixes the terms and gives back a link', async () => {
     const { m, job: j } = await job();
     expect(j).toMatchObject({ status: 'waiting', amount_usdc: '800.0000000', freelancer: m.address, referee: REFEREE, deliver_days: 14, review_secs: 7 * DAY, problem: null });
-    expect(j.job_url).toBe(`http://app.test/job/${j.id}`);
+    expect(j.job_url).toBe(`http://app.test/course/${j.id}`);
     await expect(h.db.query('UPDATE jobs SET amount_usdc = 1 WHERE id = $1', [j.id])).rejects.toThrow('immutable');
     await expect(h.db.query('UPDATE jobs SET freelancer = $2 WHERE id = $1', [j.id, newAddress()])).rejects.toThrow('immutable');
   });
@@ -301,7 +301,7 @@ describe('reading the contract', () => {
   });
 
   it('turns the contract’s refusals into plain words, and stops at a high fee', async () => {
-    await preparing({ error: 'HostError: Error(Contract, #6)' }, (c) => expect(c.prepare(LOCK, 'lock', terms, signer)).rejects.toMatchObject({ code: 'ACTION_NOT_ALLOWED', message: 'Something is already locked for this job.' }));
+    await preparing({ error: 'HostError: Error(Contract, #6)' }, (c) => expect(c.prepare(LOCK, 'lock', terms, signer)).rejects.toMatchObject({ code: 'ACTION_NOT_ALLOWED', message: 'Something is already locked for this course.' }));
     await preparing({ error: 'HostError: Error(WasmVm, InvalidAction)' }, (c) => expect(c.prepare(LOCK, 'lock', terms, signer)).rejects.toMatchObject({ code: 'ACTION_FAILED' }));
     await preparing({ transactionData: estimate('10000001'), results: answer }, (c) => expect(c.prepare(LOCK, 'approve', terms, signer)).rejects.toMatchObject({ code: 'FEE_TOO_HIGH' }), '10000001');
   });

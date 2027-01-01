@@ -62,6 +62,8 @@ The payer signs in their own wallet and the browser submits straight to Horizon.
 
 ## Jobs (cookie or API key)
 
+The web app calls a job a **course**. In the contract and the API, a course is called a `job`, the tutor is `freelancer` and the student is `client`. Those names are part of the deployed contract, and of the hash each payment is stored under, so they stay.
+
 A job's price is locked in the [lock contract](https://github.com/StarGate-xyz/stargate-contracts#payment-lock) before work starts. The contract is the record; these endpoints read it.
 
 | Method and path | Result |

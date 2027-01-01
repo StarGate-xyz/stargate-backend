@@ -103,11 +103,11 @@ try {
   console.log(`
   Stargate is running:  ${APP}
 
-  Try a whole job in two minutes, with free test money:
+  Try a whole course in two minutes, with free test money:
     1. Sign up, and make a practice wallet when asked.
-    2. Create a job for $5. The light is grey: "Don't start yet".
-    3. Open the job's link in another window and lock the price with a practice wallet.
-    4. The first window turns green. Press "I've delivered".
+    2. Create a course for $5. The light is grey: "Don't teach yet".
+    3. Be the student: open the course link in another window and lock the price.
+    4. The first window turns green. Press "I've taught every lesson".
     5. Approve in the other window. The money lands in the first wallet.
 
   Ctrl+C stops everything.`);
